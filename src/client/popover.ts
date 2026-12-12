@@ -582,12 +582,21 @@ export interface EditPopoverOptions {
   readonly placement?: 'above' | 'below'
   readonly t: Translate
   /**
-   * Withdraw from `seq` and send `text` (restoring files too when `withFiles`).
-   * Resolves true once the edited text went out; false leaves the dialog open so
-   * the user keeps the text they typed.
+   * Withdraw from `seq` and send `text` (restoring files too when `withFiles`),
+   * carrying the images pasted into / dropped on the dialog (`images` is empty
+   * when none were attached). Resolves true once the edit went out; false keeps
+   * the dialog open, text and images alike, so nothing the user produced is lost.
    */
-  readonly onEdit: (text: string, withFiles: boolean) => Promise<boolean>
+  readonly onEdit: (text: string, withFiles: boolean, images: readonly File[]) => Promise<boolean>
 }
+
+/**
+ * The harness's image intake whitelist, mirrored from the composer's
+ * `IMAGE_MEDIA_EXTENSION` map: only these types are accepted by the upload the
+ * dialog's attachments go through, so everything else is ignored before it can
+ * fail inside the host.
+ */
+const EDIT_IMAGE_TYPES: ReadonlySet<string> = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
 
 /** The restore glyph: a turn-back arrow, the same idea as the row's rewind action. */
 const RESTORE_GLYPH = '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">'
@@ -678,6 +687,76 @@ export function openEditPopover(opts: EditPopoverOptions): void {
   input.addEventListener('input', () => autosize(input))
   field.append(input)
 
+  // Pasted or dropped images: held by the dialog until the send lands, so a
+  // refused send never loses what the user attached. Thumbnails use object
+  // URLs, revoked on removal and when the dialog closes.
+  const images: File[] = []
+  const imageUrls: string[] = []
+  const attach = el('div', CLASS.editAttach)
+  const attachHint = el('span', CLASS.editAttachHint, t('edit.attach.hint'))
+  attach.append(attachHint)
+
+  /** Rebuild the thumbnail row, or the quiet hint when nothing is attached. */
+  const renderAttach = (): void => {
+    if (images.length === 0) {
+      attach.replaceChildren(attachHint)
+      return
+    }
+    attach.replaceChildren(...images.map((file, index) => {
+      const chip = el('div', CLASS.editChip)
+      const url = imageUrls[index] ?? ''
+      if (url !== '') {
+        const thumb = document.createElement('img')
+        thumb.className = CLASS.editChipThumb
+        thumb.src = url
+        thumb.alt = file.name
+        chip.append(thumb)
+      }
+      const remove = document.createElement('button')
+      remove.type = 'button'
+      remove.className = CLASS.editChipRemove
+      remove.setAttribute('aria-label', t('edit.attach.remove'))
+      remove.title = file.name
+      remove.innerHTML = CLOSE_GLYPH
+      remove.addEventListener('click', () => {
+        const url = imageUrls[index]
+        if (url !== undefined && url !== '') URL.revokeObjectURL(url)
+        images.splice(index, 1)
+        imageUrls.splice(index, 1)
+        renderAttach()
+      })
+      chip.append(remove)
+      return chip
+    }))
+  }
+
+  /** Admit image files; anything outside the host's intake is ignored. */
+  const addImages = (picked: Iterable<File>): void => {
+    if (sending) return
+    let added = 0
+    for (const file of picked) {
+      if (!EDIT_IMAGE_TYPES.has(file.type)) continue
+      images.push(file)
+      imageUrls.push(typeof URL.createObjectURL === 'function' ? URL.createObjectURL(file) : '')
+      added += 1
+    }
+    if (added > 0) {
+      error.hidden = true
+      renderAttach()
+    }
+  }
+
+  input.addEventListener('paste', (event: ClipboardEvent) => {
+    const clipboard = event.clipboardData
+    if (clipboard === null) return
+    const picked = [...clipboard.files].filter(file => EDIT_IMAGE_TYPES.has(file.type))
+    if (picked.length === 0) return
+    // Keep the image binary out of the textarea: a screenshot often carries a
+    // text/plain flavour too, which would otherwise paste as a file name.
+    event.preventDefault()
+    addImages(picked)
+  })
+
   // File restore: a chip in the composer's own toolbar, the way a composer
   // carries its tools. It only appears once the preview reports something
   // restorable — a control that cannot be turned on is decoration.
@@ -731,7 +810,32 @@ export function openEditPopover(opts: EditPopoverOptions): void {
   chord.setAttribute('aria-hidden', 'true')
   bar.append(fileSwitch, el('div', CLASS.editSpacer), chord, cancel, submit)
 
-  root.append(header, hint, field, files, error, bar)
+  // Dropping image files anywhere on the panel feeds the same intake as a
+  // paste; the field highlights while the drag carries files. Non-file drags
+  // (text, selections) keep their native behaviour.
+  root.addEventListener('dragover', (event: DragEvent) => {
+    const transfer = event.dataTransfer
+    if (transfer === null || ![...transfer.types].includes('Files')) return
+    event.preventDefault()
+    transfer.dropEffect = 'copy'
+    root.classList.add(CLASS.editDropping)
+  })
+  root.addEventListener('dragleave', (event: DragEvent) => {
+    const next = event.relatedTarget
+    if (next instanceof Node && root.contains(next)) return
+    root.classList.remove(CLASS.editDropping)
+  })
+  root.addEventListener('drop', (event: DragEvent) => {
+    root.classList.remove(CLASS.editDropping)
+    const transfer = event.dataTransfer
+    if (transfer === null || transfer.files.length === 0) return
+    // Never let the browser navigate to the dropped file, even when none of
+    // the dropped files is an image the host accepts.
+    event.preventDefault()
+    addImages(transfer.files)
+  })
+
+  root.append(header, hint, field, attach, files, error, bar)
 
 
   /** Lock or unlock the dialog while one submit is in flight. */
@@ -741,6 +845,7 @@ export function openEditPopover(opts: EditPopoverOptions): void {
     cancel.disabled = sending
     fileSwitch.disabled = sending
     submit.disabled = sending
+    for (const remove of attach.querySelectorAll<HTMLButtonElement>('.' + CLASS.editChipRemove)) remove.disabled = sending
     submit.setAttribute('aria-busy', String(sending))
     submit.setAttribute('aria-label', sending ? t('edit.sending') : t('edit.submit'))
   }
@@ -763,7 +868,7 @@ export function openEditPopover(opts: EditPopoverOptions): void {
     error.hidden = true
     sending = true
     busy(true)
-    void opts.onEdit(text, withFiles).then(sent => {
+    void opts.onEdit(text, withFiles, images.slice()).then(sent => {
       if (sent) {
         closePopover()
         return
@@ -796,7 +901,16 @@ export function openEditPopover(opts: EditPopoverOptions): void {
 
   const shell = mountShell(root, anchor, onKeyDown, opts.placement ?? 'below')
   popoverEl = root
-  disposeOutside = shell.dispose
+  // Every dismissal (Esc, outside click, cancel, a successful send) funnels
+  // through closePopover, which calls this: hand back the shell and release the
+  // thumbnails' object URLs with it.
+  disposeOutside = () => {
+    shell.dispose()
+    for (const url of imageUrls) {
+      if (url !== '') URL.revokeObjectURL(url)
+    }
+    imageUrls.length = 0
+  }
   input.focus()
   input.setSelectionRange(input.value.length, input.value.length)
   autosize(input)

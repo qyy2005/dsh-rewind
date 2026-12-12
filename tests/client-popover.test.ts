@@ -264,7 +264,7 @@ describe('closePopover (the unload teardown)', () => {
 })
 
 describe('openEditPopover (edit and resend)', () => {
-  type EditCall = (text: string, withFiles: boolean) => Promise<boolean>
+  type EditCall = (text: string, withFiles: boolean, images: readonly File[]) => Promise<boolean>
 
   /** Open the dialog; the host answer defaults to "sent". */
   function openEditDialog(onEdit: EditCall = () => Promise.resolve(true), preview?: () => Promise<PreviewOutcome>): EditCall {
@@ -276,6 +276,27 @@ describe('openEditPopover (edit and resend)', () => {
   const field = (): HTMLTextAreaElement => document.querySelector<HTMLTextAreaElement>('.' + CLASS.editInput)!
   const fileSwitch = (): HTMLButtonElement => document.querySelector<HTMLButtonElement>('.' + CLASS.editSwitch)!
   const primary = (): HTMLButtonElement => document.querySelector<HTMLButtonElement>('.' + CLASS.popoverPrimary)!
+  const chips = (): NodeListOf<HTMLElement> => document.querySelectorAll<HTMLElement>('.' + CLASS.editChip)
+
+  /** A clipboard image the harness's intake whitelist accepts. */
+  const imageFile = (name = 'shot.png', type = 'image/png'): File =>
+    new File([new Uint8Array([1, 2, 3])], name, { type })
+
+  /** Dispatch a paste carrying `files` (jsdom has no ClipboardEvent payload). */
+  function pasteFiles(files: File[]): Event {
+    const event = new Event('paste', { bubbles: true, cancelable: true })
+    Object.defineProperty(event, 'clipboardData', { value: { files } })
+    field().dispatchEvent(event)
+    return event
+  }
+
+  /** Dispatch a drop carrying `files` on the dialog root. */
+  function dropFiles(files: File[]): Event {
+    const event = new Event('drop', { bubbles: true, cancelable: true })
+    Object.defineProperty(event, 'dataTransfer', { value: { files } })
+    document.querySelector('.' + CLASS.edit)!.dispatchEvent(event)
+    return event
+  }
 
   it('opens with the message text and hides the file switch when nothing is restorable', async () => {
     openEditDialog(undefined, async () => ({ kind: 'success', files: [], backupOff: false }))
@@ -300,7 +321,7 @@ describe('openEditPopover (edit and resend)', () => {
   })
 
   it('sends the edited text with the switch state and closes once it lands', async () => {
-    const onEdit = vi.fn((_text: string, _withFiles: boolean): Promise<boolean> => Promise.resolve(true))
+    const onEdit = vi.fn((_text: string, _withFiles: boolean, _images: readonly File[]): Promise<boolean> => Promise.resolve(true))
     openEditDialog(onEdit, async () => ({
       kind: 'success',
       files: [{ path: 'a.ts', action: 'restore' }],
@@ -312,12 +333,12 @@ describe('openEditPopover (edit and resend)', () => {
     expect(fileSwitch().getAttribute('aria-checked')).toBe('true')
     primary().click()
     await settle()
-    expect(onEdit).toHaveBeenCalledWith('edited text', true)
+    expect(onEdit).toHaveBeenCalledWith('edited text', true, [])
     expect(document.querySelector('.' + CLASS.popover)).toBeNull()
   })
 
   it('refuses an empty message without calling the host', () => {
-    const onEdit = vi.fn((_text: string, _withFiles: boolean): Promise<boolean> => Promise.resolve(true))
+    const onEdit = vi.fn((_text: string, _withFiles: boolean, _images: readonly File[]): Promise<boolean> => Promise.resolve(true))
     openEditDialog(onEdit, async () => ({ kind: 'success', files: [], backupOff: false }))
     field().value = '   '
     primary().click()
@@ -333,5 +354,59 @@ describe('openEditPopover (edit and resend)', () => {
     expect(document.querySelector('.' + CLASS.popover)).not.toBeNull()
     expect(field().value).toBe('edited text')
     expect(document.querySelector('.' + CLASS.editError)?.textContent).toBe('edit.sendFailed')
+  })
+
+  it('attaches a pasted image and sends it with the edit', async () => {
+    const onEdit = vi.fn((_text: string, _withFiles: boolean, _images: readonly File[]): Promise<boolean> => Promise.resolve(true))
+    openEditDialog(onEdit)
+    const pasted = imageFile()
+    const event = pasteFiles([pasted])
+    expect(event.defaultPrevented).toBe(true)
+    expect(chips().length).toBe(1)
+    primary().click()
+    await settle()
+    expect(onEdit).toHaveBeenCalledWith('hello there', false, [pasted])
+    expect(document.querySelector('.' + CLASS.popover)).toBeNull()
+  })
+
+  it('attaches images dropped on the dialog', async () => {
+    const onEdit = vi.fn((_text: string, _withFiles: boolean, _images: readonly File[]): Promise<boolean> => Promise.resolve(true))
+    openEditDialog(onEdit)
+    const dropped = imageFile('drop.webp', 'image/webp')
+    const event = dropFiles([dropped])
+    expect(event.defaultPrevented).toBe(true)
+    expect(chips().length).toBe(1)
+    primary().click()
+    await settle()
+    expect(onEdit).toHaveBeenCalledWith('hello there', false, [dropped])
+  })
+
+  it('drops a removed image from the send', async () => {
+    const onEdit = vi.fn((_text: string, _withFiles: boolean, _images: readonly File[]): Promise<boolean> => Promise.resolve(true))
+    openEditDialog(onEdit)
+    pasteFiles([imageFile()])
+    document.querySelector<HTMLButtonElement>('.' + CLASS.editChipRemove)!.click()
+    expect(chips().length).toBe(0)
+    primary().click()
+    await settle()
+    expect(onEdit).toHaveBeenCalledWith('hello there', false, [])
+  })
+
+  it('ignores a paste that carries no accepted image type', () => {
+    openEditDialog()
+    const event = pasteFiles([new File(['notes'], 'notes.txt', { type: 'text/plain' })])
+    expect(event.defaultPrevented).toBe(false)
+    expect(chips().length).toBe(0)
+  })
+
+  it('keeps the attached image on screen when the host cannot send', async () => {
+    openEditDialog(() => Promise.resolve(false))
+    const image = imageFile()
+    pasteFiles([image])
+    primary().click()
+    await settle()
+    expect(document.querySelector('.' + CLASS.editError)?.textContent).toBe('edit.sendFailed')
+    expect(chips().length).toBe(1)
+    expect(field().value).toBe('hello there')
   })
 })

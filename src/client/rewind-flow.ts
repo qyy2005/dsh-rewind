@@ -250,6 +250,11 @@ function nextFrame(): Promise<void> {
  * The withdraw is the same `/rewind` command the ↶ action runs, so the host's
  * admission (subagent refusal, shadowed target, running turn) applies unchanged
  * and no second truncation mechanism exists in this plugin.
+ *
+ * The images the dialog accepted (pasted or dropped) enter the composer's own
+ * draft through `attachImages` after the text write and before the submit, so
+ * the host owns their upload exactly as it does for a dragged-in image; a
+ * refusal keeps the dialog open with the images still on screen.
  * @returns whether the edited text was handed to the composer and sent.
  */
 export async function runEditAndResend(
@@ -257,8 +262,10 @@ export async function runEditAndResend(
   seq: number,
   text: string,
   mode: 'chat' | 'both',
+  images: readonly File[],
   isMainViewSession: (sessionId: string) => boolean,
   setComposerText: (sessionId: string, text: string) => boolean,
+  attachImages: (sessionId: string, files: readonly File[]) => Promise<boolean>,
   submitComposer: (sessionId: string) => boolean,
   chatOf: ChatOf,
   watchChat: ChatWatch,
@@ -268,6 +275,10 @@ export async function runEditAndResend(
   try {
     if (!setComposerText(session.sessionId, text)) {
       showHint('the composer did not accept the edited text')
+      return false
+    }
+    if (!await attachImages(session.sessionId, images)) {
+      showHint('the composer did not accept the images')
       return false
     }
     await nextFrame()

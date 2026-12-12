@@ -65,6 +65,7 @@ dsh plugin --profile <name> add file:<repo absolute path>
 Your own messages carry a **✏** to the right of ↶. Clicking it opens the edit panel:
 
 - The panel is prefilled with the message's full text; the message's timestamp sits in the top-right corner.
+- Paste a screenshot straight into the panel (`⌘/Ctrl+V`) or drop image files on it: thumbnails line up under the text, each removable with its ×. Images go out through the host's own attachment channel together with the edit.
 - Press the round send button: the plugin first rewinds to that message (the same execution path as ↶ — it only appends mask markers), then sends the edited text as a new turn. The session id does not change and no conversation is added to the sidebar.
 - The **⟲ roll files back too ·N** pill at the bottom of the panel also rolls back the file changes recorded after that turn (new files are deleted, edited files restored, deleted files recovered). The pill is absent when there is nothing to restore.
 - If sending fails, the panel stays open with the edited text intact so you can retry.

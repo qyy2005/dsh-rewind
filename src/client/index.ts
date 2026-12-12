@@ -328,6 +328,42 @@ export function apply(ctx: ClientContext): void {
     }
 
     /**
+     * The edit dialog's image intake: files pasted into or dropped on the
+     * dialog enter the composer's draft through the same `createDrafts` +
+     * `addAttachments` path a dragged-in image takes, so the host owns the
+     * upload and the edit send never reaches into an attachment store itself.
+     * A refusal (the composer is busy) releases the drafts and reports false,
+     * and the dialog keeps the images on screen for a retry.
+     */
+    const attachImages = async (sessionId: string, files: readonly File[]): Promise<boolean> => {
+      if (files.length === 0) return true
+      const session = sessionOf(sessionId)
+      const conversation = (ctx as { get(name: string): unknown }).get('conversation') as {
+        input?: { for(actx: unknown): { addAttachments(ids: readonly string[]): boolean } }
+        createDrafts?: (id: SessionId, files: readonly File[], uploadImages: boolean) => readonly { id: string }[]
+        releaseDraftAttachments?: (drafts: readonly { id: string }[]) => void
+      } | undefined
+      const scope = (ctx.sessions as { scope?: (id: SessionId) => unknown }).scope?.(sessionId as SessionId)
+      if (session === undefined || conversation?.input === undefined || conversation.createDrafts === undefined || scope === undefined) {
+        rewindLog.warn('edit', 'image attach unavailable (conversation services not ready)')
+        return false
+      }
+      try {
+        const drafts = conversation.createDrafts(sessionId as SessionId, files, session.getSnapshot().subagent === null)
+        const admitted = conversation.input.for(scope).addAttachments(drafts.map(draft => draft.id))
+        if (!admitted) {
+          rewindLog.warn('edit', `composer refused ${drafts.length} edited image(s) (busy)`)
+          conversation.releaseDraftAttachments?.(drafts)
+          return false
+        }
+        return true
+      } catch (error) {
+        rewindLog.warn('edit', 'image attach threw', error)
+        return false
+      }
+    }
+
+    /**
      * The composer writer: the `conversation` service's `input` resolver
      * (`SessionInputResolver`), whose `setDraft` replaces the whole composer
      * draft through the harness's own Lexical editor. Wrapped in `writeComposer`
@@ -555,14 +591,16 @@ export function apply(ctx: ClientContext): void {
         placement: 'below',
         t,
         // The dialog keeps itself open until this resolves true: a failed send
-        // must not discard the text the user is editing.
-        onEdit: (text, withFiles) => runEditAndResend(
+        // must not discard the text or the images the user is editing.
+        onEdit: (text, withFiles, images) => runEditAndResend(
           face,
           row.seq,
           text,
           withFiles ? 'both' : 'chat',
+          images,
           isMainViewSession,
           setComposerText,
+          attachImages,
           submitComposer,
           chatOf,
           watchChat,

@@ -44,6 +44,12 @@ export const CLASS = {
   editFoot: 'dsh-rewind-edit-foot',
   editNote: 'dsh-rewind-edit-note',
   editError: 'dsh-rewind-edit-error',
+  editAttach: 'dsh-rewind-edit-attach',
+  editAttachHint: 'dsh-rewind-edit-attach-hint',
+  editChip: 'dsh-rewind-edit-chip',
+  editChipThumb: 'dsh-rewind-edit-chip-thumb',
+  editChipRemove: 'dsh-rewind-edit-chip-remove',
+  editDropping: 'dsh-rewind-edit-dropping',
 } as const
 
 /** One injected stylesheet (scoped under `.dsh-rewind-*`). */
@@ -420,6 +426,68 @@ export const STYLE = `
   line-height: 22px;
   resize: none;
   outline: none;
+}
+/* Pasted or dropped images ride under the text well as thumbnails, the way the
+   composer's own attachment rail does; the remove control only shows on hover
+   or focus so the row stays quiet. */
+.dsh-rewind-edit-attach {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+.dsh-rewind-edit-attach-hint {
+  font-size: 11.5px;
+  line-height: 16px;
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsh-rewind-edit-chip {
+  position: relative;
+  flex: none;
+  width: 44px;
+  height: 44px;
+  border-radius: 10px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--dsw-alias-label-primary) 7%, transparent);
+}
+.dsh-rewind-edit-chip-thumb {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.dsh-rewind-edit-chip-remove {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--dsw-alias-label-primary) 72%, transparent);
+  color: var(--dsw-alias-label-primary-foreground);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+.dsh-rewind-edit-chip:hover .dsh-rewind-edit-chip-remove,
+.dsh-rewind-edit-chip-remove:focus-visible {
+  opacity: 1;
+}
+.dsh-rewind-edit-chip-remove:disabled {
+  cursor: default;
+  opacity: 0;
+}
+/* The drop target speaks once a file drag enters the panel (the same focus-ring
+   tone as the caret, so it reads as "this surface takes the file here"). */
+.dsh-rewind-popover.dsh-rewind-edit.dsh-rewind-edit-dropping .dsh-rewind-edit-field {
+  background: color-mix(in srgb, var(--dsw-alias-label-primary) 5%, transparent);
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--dsw-alias-button-primary-fill) 70%, transparent);
 }
 .dsh-rewind-edit-bar {
   display: flex;
