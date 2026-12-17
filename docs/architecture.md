@@ -18,28 +18,38 @@ credentials access.
 The module map:
 
 ```
-src/index.ts            host plugin: /rewind, /undo, /snapshot-auto-cleanup + checkpoint pipeline
+src/index.ts            host plugin: v1 routes + checkpoint pipeline + automatic cleanup
+src/engine.ts           host-internal preview/commit operations behind the v1 routes
+src/marker.ts           rewind-marker content + source constants
 src/rewind.ts           pure planning: target resolution, surface range, candidate listing
 src/snapshot.ts         checkpoint store: dense manifests, first-touch capture,
-                        restore/preview, retention/GC, whole-session cleanup
+                        restore/preview, retention/GC, stale-session sweep
 src/snapshot-format.ts  durable format: naming, meta/checkpoint codecs,
                         structural validation
 src/snapshot-fs.ts      filesystem primitives: atomic JSON, streaming compares,
                         location pin, unsafe-target rejection
-src/snapshot-cleanup.ts cleanup policy + config persistence + auto-sweep throttle
-src/locales.ts          host i18n (t() renderer, HostKey)
-src/client/index.ts     client entry: command decoration, mounts, locale, teardown
-src/client/action.tsx   the ↶ button both mount paths share
-src/client/mount.tsx    durable-row action: takes over the user/steering renderer
+src/snapshot-cleanup.ts cleanup policy + auto-sweep
+src/client/index.ts     client entry: /rewind + /undo commands, mounts, locale, teardown
+src/client/command-takeover.ts  command-face takeover service (ctx.dshRewind.commands)
+src/client/button-face.ts  button-face takeover service (ctx.dshRewind.buttons)
+src/client/face.ts      the ctx.dshRewind face: commands + buttons
+src/client/command-names.ts  /rewind + /undo command names
+src/client/command-conflicts.ts  host command-name ownership probe
+src/client/icon.tsx     the shared ↶ glyph (row action and command row)
+src/client/action.tsx   the ↶ button the slot entry and steering takeover share
+src/client/mount.tsx    steering-row action: takes over the renderer
 src/client/pending-mount.tsx  unclaimed-steering retract layer
 src/client/pending.ts   pending-steering bubble ↔ inbox next-step (user-sourced) matching, pure
 src/client/retract.ts   pending retract: queue removal + composer refill
-src/client/rewind-flow.ts  executed rewind + composer refill
+src/client/rewind-flow.ts  preview → commit + composer refill
 src/client/popover.ts   mode-selection popover, plus the pending-retract confirm
 src/client/visibility.ts  snapshot-level hidden span (wraps the chat builder)
-src/client/hidden.ts    Chat-snapshot readers and executed-rewind cut derivation, pure
-src/client/candidates.ts  rewind candidate listing (rewindCandidatesOf), pure
-src/client/host-api.ts  exact /api reads (preview, candidates)
+src/client/marker-node.ts  chat Definition publishing the durable marker cut node
+src/client/hidden.ts    rewind-marker cut derivation + image readers, pure
+src/client/candidates.ts  candidate row mapping, pure
+src/client/host-api.ts  v1 contract client (health, preview, commit) + internal picker candidates
+src/client/claim.ts     third-party takeover store (full claim + button gate)
+src/client/errors.ts    contract code → dictionary key mapping
 src/client/settings-card.tsx  settings form on the bundle page (plugins.bundle.config)
 src/client/locales.ts   per-language copy registry (LocaleNamespaceMap)
 src/client/styles.ts    injected styles (dsh design tokens)
@@ -47,7 +57,7 @@ src/client/build-info.ts  client build identity (__DSH_REWIND_VERSION__ / __DSH_
 src/client/log.ts       client logger (namespaced, dsh-rewind.debug-gated)
 scripts/build.mjs       esbuild: lib/index.js (host ESM) + lib/client.js (loader closure) + .d.ts
 scripts/update-badge.mjs       regenerate the tests badge (CI only)
-scripts/verify-host.mjs end-to-end host verification (checkpoint pipeline + restore + clear)
+scripts/verify-host.mjs end-to-end host verification (checkpoint pipeline + restore)
 scripts/session-decode.mjs / session-encode.mjs  `.jsonl.zstd` codec (test fixtures)
 tests/                  vitest suites (rewind / checkpoint / client / lifecycle / compatibility)
 docs/                   maintainer docs: compat/, release/ subdirectories
@@ -72,20 +82,22 @@ Two dependency rules keep the design testable:
 ## Rewind pipeline
 
 ```
-↶ button / /rewind-plugin @<seq> both
-  → handleRewind: parseRewindTarget + planRewind (target must be a
-    user/message currently on the surface)
-  → agent.cancel({ keepInbox: true }) if running; waitForAgentIdle
-  → dropPendingSteering (next-step inbox only; queued messages untouched)
-  → append the rewind marker = a user/message with surfaceOp
+↶ button / client /rewind command / third-party POST commit
+  → adapter (client picker, or the v1 route):
+    validate input, resolve the target
+  → engine.commit: reserve the session → compare headSeq (head-changed = no
+    write, no cancel) → conversation: cancel + await quiescence → plan the
+    surface after quiescence → drop pending steering → append the rewind
+    marker = a user/message with surfaceOp
     { op: 'replace', startSeq, endSeq } over the target and every surface
     node after it (+ sourceEventSeqs = shadowed seqs)  [a single event]
-  → if mode 'both': target seq → user/message.data.id →
-    store.restoreAfter(messageId) + syncRestoreObservations
-  → result text reports restored/deleted counts and every skipped/failed path
-    (human copy, never parsed)
-  → client: hides withdrawn rows through the Chat snapshot visibility input,
-    refills composer with the target message's text
+  → files: target seq → user/message.data.id → store.restoreAfter(messageId)
+    + syncRestoreObservations
+  → result: stable code + raw outcome; the adapter localizes it
+  → client: preview → confirm → commit, refills from preview.withdraw
+  → visibility: the marker Definition publishes a hidden chat node carrying
+    the durable cut; the builder wrapper hides [target, marker] on every load,
+    independent of the trigger
 ```
 
 Key invariants:
@@ -124,14 +136,14 @@ removed in the `0.10.x` line.
 agent/pre-step      message boundary: after claim and before the user messages
                     are appended, writes one dense manifest per user-sourced
                     message in the batch; the last is current.
-tools/execute       first touch: for write / edit, before the body runs, a path
-                    not yet in the current manifest gets a v1 row with its
-                    pre-touch state.
+tools/execute       first touch: for write / edit / apply_patch, before the
+                    body runs, a path not yet in the current manifest gets a v1
+                    row with its pre-touch state.
 load / GC           read meta, drop malformed/orphan manifests, retain the
                     bounded window, reclaim unreferenced versions; current
                     stays undefined until the next admitted step.
-clearSession /      whole-session cleanup deletes the session directory
-pruneStale          (new storage and old members), independent of references.
+pruneStale          stale-session sweep deletes the session directory
+                    (new storage and old members), independent of references.
 ```
 
 ## Open directions
@@ -142,7 +154,7 @@ Ideas under consideration, not commitments:
   per-process; a cross-process exclusive lock would cover multiple host
   processes on one worktree.
 - **Locale expansion**: copy lives in per-language dictionaries registered through
-  `HOST_DICTS` / `CLIENT_DICTS`; adding a language is a dictionary plus its
+  `CLIENT_DICTS`; adding a language is a dictionary plus its
   `locale/<tag>.json` metadata, with no wiring or test edits.
 - **Composer re-send polish**: the target text is already refilled after a
   rewind; a first-class "edit and re-send" affordance is a small extension.

@@ -14,16 +14,16 @@ first), and the docs live under `docs/` with an index in `docs/README.md`.
 
 ## Prerequisites
 
-- Node `>=24.9.0` (see `engines` in `package.json`), npm.
+- Node.js and npm (use a Node version supported by the target DSH release).
 
 ## Setup and commands
 
 ```sh
 npm install            # devDeps from the npm registry
 npm run build          # esbuild → lib/ (host ESM + client closure + types)
-npm run check          # one-shot full gate: typecheck + test + build + verify:host + pack --dry-run
+npm run check          # one-shot full gate: typecheck + build + test + verify:host + pack --dry-run
 npm run typecheck      # tsc --noEmit (host / client / client-test)
-npm test               # vitest: unit + compatibility suites
+npm test               # vitest: unit + compatibility suites (prebuilt-artifact checks skip until npm run build)
 npm run verify:host    # end-to-end host verification (full check suite)
 ```
 
@@ -63,7 +63,7 @@ npm run verify:host    # end-to-end host verification (full check suite)
 - Store behavior (`snapshot.ts`) → `tests/checkpoint-store.test.ts` and
   `tests/checkpoint-restore.test.ts`, plus
   `tests/lifecycle-roundtrip.test.ts`; `scripts/verify-host.mjs` drives the
-  built plugin end to end (pre-step manifests, first touch, restore, clear).
+  built plugin end to end (pre-step manifests, first touch, restore).
 - Harness interaction → the compatibility suites
   (`compat-invariants` / `compat-interop` / `compat-gaps`) and
   `scripts/verify-host.mjs`.

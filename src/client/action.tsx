@@ -6,32 +6,22 @@
  * copy and a marker, into an unclaimed steering bubble.
  *
  * The action only records intent: a click opens the popover variant, which
- * confirms and runs the host command / queue mutation (see `popover.ts`,
- * `rewind-flow.ts`, `retract.ts`); the host's admission stays the authority.
+ * confirms and runs the v1 commit or the queue mutation (see `popover.ts`,
+ * `rewind-flow.ts`, `retract.ts`); the host remains the authority.
  *
  * @module dsh-rewind/client/action
  */
 
+import { useSyncExternalStore } from 'react'
 import type { ReactNode } from 'react'
 import { Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { TakeoverStore } from './claim.ts'
+import { RewindIcon } from './icon.tsx'
 import type { RewindKey } from './locales.ts'
 import type { RowAction, RowActionRenderer } from './mount.tsx'
 import { CLASS } from './styles.ts'
 
 type Translate = (key: RewindKey, params?: Record<string, unknown>) => string
-
-/**
- * The ↶ glyph, drawn inline because the product icon set has no rewind
- * artwork. It renders at the row's glyph scale (the neighbouring Copy/branch
- * icons are 15px) with a 1.25 stroke; at 1 the single open stroke reads thinner
- * than their dense outlines.
- */
-const ICON = (
-  <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-    <path d="M6.5 2.5 2.5 6.5l4 4" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" />
-    <path d="M2.5 6.5h7a4 4 0 0 1 4 4v1.5" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
-  </svg>
-)
 
 /** The shared button's inputs. */
 export interface RewindActionButtonProps {
@@ -60,13 +50,119 @@ export function RewindActionButton({ t, titleKey, ariaKey, pending = false, onOp
           onOpen(event.currentTarget)
         }}
       >
-        {ICON}
+        <RewindIcon size={15} />
       </button>
     </Tooltip>
   )
 }
 
-/** The pencil glyph, drawn inline to the row's 15px glyph scale and 1.25 stroke. */
+/**
+ * One row's action, gated on the live takeover state: a full action claim or a
+ * button-face takeover removes the button from the document, and releasing
+ * either restores it.
+ */
+function GatedRowAction(props: {
+  readonly takeover: TakeoverStore
+  readonly t: Translate
+  readonly open: (anchor: HTMLElement) => void
+  readonly titleKey: RewindKey
+  readonly ariaKey: RewindKey
+}): ReactNode {
+  const takeover = useSyncExternalStore(props.takeover.subscribe, props.takeover.getSnapshot, props.takeover.getSnapshot)
+  if (takeover.buttonYield) return null
+  return <RewindActionButton t={props.t} titleKey={props.titleKey} ariaKey={props.ariaKey} onOpen={props.open} />
+}
+
+/**
+ * One gated button for an eligible session, nothing otherwise or while a
+ * third-party claim or button takeover owns the trigger.
+ */
+function gatedEntry<P extends { readonly sessionId: string }>(
+  t: Translate,
+  eligible: (sessionId: string) => boolean,
+  open: (props: P, anchor: HTMLElement) => void,
+  takeover: TakeoverStore,
+): (props: P) => ReactNode {
+  return props => (eligible(props.sessionId) ? (
+    <GatedRowAction
+      takeover={takeover}
+      t={t}
+      titleKey="button.title"
+      ariaKey="button.aria"
+      open={anchor => open(props, anchor)}
+    />
+  ) : null)
+}
+
+/** The A2 mount's action renderer (the steering row it takes over). */
+export function rewindActionRenderer(
+  t: Translate,
+  eligible: (sessionId: string) => boolean,
+  open: (row: RowAction, anchor: HTMLElement) => void,
+  takeover: TakeoverStore,
+): RowActionRenderer {
+  return gatedEntry(t, eligible, open, takeover)
+}
+
+/** One durable user message addressed by the official user-action slot. */
+export interface UserActionTarget {
+  readonly sessionId: string
+  readonly messageId: string
+}
+
+/** Minimal chat-node face for the target-text seed (identity and text blocks). */
+interface ChatNodeText {
+  readonly kind: string
+  readonly anchorSeq?: number
+  readonly seq?: number
+  readonly data: {
+    readonly messageId?: string
+    readonly content?: readonly { readonly type: string; readonly text?: string }[]
+    readonly time?: number
+  }
+}
+
+/** The session-standard `useChat` selector hook, structurally typed. */
+export interface UserActionSlotProps extends UserActionTarget {
+  readonly useChat: <T>(selector: (snapshot: { readonly nodes: { values(): readonly ChatNodeText[] } }) => T) => T
+  readonly t: Translate
+}
+
+/** Join the node's text blocks, matching the host's withdrawal text. */
+function textOf(nodes: { values(): readonly ChatNodeText[] }, messageId: string): string {
+  for (const node of nodes.values()) {
+    if (node.kind !== 'user' || node.data.messageId !== messageId) continue
+    return (node.data.content ?? [])
+      .map(block => block.type === 'text' ? block.text ?? '' : '')
+      .join('')
+  }
+  return ''
+}
+
+/** The official `conversation.chat.user-actions` entry (durable message id). */
+export function rewindSlotEntry(
+  eligible: (sessionId: string) => boolean,
+  open: (target: UserActionTarget, anchor: HTMLElement, text: string) => void,
+  takeover: TakeoverStore,
+): (props: UserActionSlotProps) => ReactNode {
+  return function UserActionEntry(props: UserActionSlotProps): ReactNode {
+    // The slot carries identity only; the chat store is the client-side text
+    // source, so the target line does not wait for the preview transport.
+    const nodes = props.useChat(snapshot => snapshot.nodes)
+    return gatedEntry(
+      props.t,
+      eligible,
+      (target: UserActionTarget, anchor) => open(
+        { sessionId: target.sessionId, messageId: target.messageId },
+        anchor,
+        textOf(nodes, target.messageId),
+      ),
+      takeover,
+    )(props)
+  }
+}
+
+/** The pencil glyph, drawn to the row's 15px glyph scale and 1.25 stroke. */
 const EDIT_ICON = (
   <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
     <path d="M9.6 3.1 12.9 6.4" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
@@ -94,40 +190,68 @@ export function EditActionButton({ t, onOpen }: { readonly t: Translate; readonl
   )
 }
 
+/** Everything the edit dialog needs about the clicked durable user message. */
+export interface EditTargetInfo {
+  readonly target: UserActionTarget
+  readonly text: string
+  readonly time?: number
+  /** Visible conversation nodes after the target that the send will withdraw. */
+  readonly withdrawnMessages: number
+}
+
+/** One row's pencil, gated on the live takeover state like the rewind button. */
+function GatedEditAction(props: {
+  readonly takeover: TakeoverStore
+  readonly t: Translate
+  readonly open: (anchor: HTMLElement) => void
+}): ReactNode {
+  const takeover = useSyncExternalStore(props.takeover.subscribe, props.takeover.getSnapshot, props.takeover.getSnapshot)
+  if (takeover.buttonYield) return null
+  return <EditActionButton t={props.t} onOpen={props.open} />
+}
+
+/** Collapse one chat snapshot into the edit target's seed, time and impact count. */
+function editTargetInfo(nodes: { values(): readonly ChatNodeText[] }, sessionId: string, messageId: string): EditTargetInfo {
+  const all = [...nodes.values()]
+  const targetNode = all.find(node => node.kind === 'user' && node.data.messageId === messageId)
+  const anchorSeq = targetNode?.anchorSeq ?? targetNode?.seq
+  const time = typeof targetNode?.data?.time === 'number' ? targetNode.data.time : undefined
+  let withdrawnMessages = 0
+  if (anchorSeq !== undefined) {
+    for (const node of all) {
+      if (node.kind !== 'user' && node.kind !== 'assistant') continue
+      const seq = node.anchorSeq ?? node.seq
+      if (seq !== undefined && seq > anchorSeq) withdrawnMessages += 1
+    }
+  }
+  return {
+    target: { sessionId, messageId },
+    text: textOf(nodes, messageId),
+    ...(time === undefined ? {} : { time }),
+    withdrawnMessages,
+  }
+}
+
 /**
- * Build the A2 mount's action renderer: one button per eligible row, nothing for
- * the rest.
- * @param t - the plugin's own translate function (the action's copy).
- * @param eligible - render-time gate: whether a row's session may offer a rewind at all.
- * @param open - opens the mode popover for one row, anchored at the button.
- * @param openEdit - opens the edit-and-resend dialog for a durable `user` row;
- *   omitted by the tests and any caller that only wants the rewind affordance.
- * @returns the renderer the mount calls for every user/steering row.
+ * The pencil entry for the official `conversation.chat.user-actions` slot:
+ * durable user messages only (steering rows are not part of that slot), sitting
+ * after the rewind button in the same action row.
  */
-export function rewindActionRenderer(
-  t: Translate,
+export function editSlotEntry(
   eligible: (sessionId: string) => boolean,
-  open: (row: RowAction, anchor: HTMLElement) => void,
-  openEdit?: (row: RowAction, anchor: HTMLElement) => void,
-): RowActionRenderer {
-  return row => {
-    if (!eligible(row.sessionId)) return null
-    const rewind = (
-      <RewindActionButton
-        t={t}
-        titleKey="button.title"
-        ariaKey="button.aria"
-        onOpen={anchor => open(row, anchor)}
-      />
-    )
-    // The rewind keeps its exact seat; the pencil follows it, and only a durable
-    // `user` row gets one (a steering row is not an editable message).
-    if (openEdit === undefined || row.kind !== 'user') return rewind
+  open: (info: EditTargetInfo, anchor: HTMLElement) => void,
+  takeover: TakeoverStore,
+): (props: UserActionSlotProps) => ReactNode {
+  return function EditSlotEntry(props: UserActionSlotProps): ReactNode {
+    const nodes = props.useChat(snapshot => snapshot.nodes)
+    if (!eligible(props.sessionId)) return null
+    const info = editTargetInfo(nodes, props.sessionId, props.messageId)
     return (
-      <>
-        {rewind}
-        <EditActionButton t={t} onOpen={anchor => openEdit(row, anchor)} />
-      </>
+      <GatedEditAction
+        takeover={takeover}
+        t={props.t}
+        open={anchor => open(info, anchor)}
+      />
     )
   }
 }

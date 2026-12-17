@@ -11,12 +11,12 @@
 export const CLASS = {
   action: 'dsh-rewind-action',
   popover: 'dsh-rewind-popover',
-  popoverBelow: 'dsh-rewind-popover-below',
   popoverTitle: 'dsh-rewind-popover-title',
   popoverTarget: 'dsh-rewind-popover-target',
   popoverOption: 'dsh-rewind-popover-option',
   popoverOptionLabel: 'dsh-rewind-popover-option-label',
   popoverOptionHint: 'dsh-rewind-popover-option-hint',
+  popoverOptionStatus: 'dsh-rewind-popover-option-status',
   popoverImpact: 'dsh-rewind-popover-impact',
   popoverNote: 'dsh-rewind-popover-note',
   popoverActions: 'dsh-rewind-popover-actions',
@@ -80,6 +80,7 @@ export const STYLE = `
     color: var(--dsw-alias-label-secondary);
   }
 }
+
 .dsh-rewind-popover {
   position: fixed;
   z-index: 1100;
@@ -106,80 +107,9 @@ export const STYLE = `
   max-height: calc(100dvh - 12px - max(12px, var(--dsh-frame-overlay-top, 12px)));
   overflow-x: hidden;
   overflow-y: auto;
-  position-area: none;
-  top: max(12px, var(--dsh-frame-overlay-top, 12px));
-  bottom: max(12px, calc(anchor(top) + 4px));
-  left: max(12px, anchor(left));
-  right: 12px;
-  position-try-fallbacks: --dsh-rewind-window, --dsh-rewind-opposite, --dsh-rewind-wide-opposite, --dsh-rewind-tall, --dsh-rewind-viewport;
-  align-self: end;
-  justify-self: start;
   height: fit-content;
   min-height: 0;
   margin: 0;
-}
-/* Below-first mirror of the official fallback order: same-side wide, opposite
-   anchored, opposite wide (the official window rule), tall, viewport. */
-.dsh-rewind-popover.dsh-rewind-popover-below {
-  top: max(12px, calc(anchor(bottom) + 4px));
-  bottom: 12px;
-  align-self: start;
-  position-try-fallbacks: --dsh-rewind-below-window, --dsh-rewind-below-opposite, --dsh-rewind-window, --dsh-rewind-tall, --dsh-rewind-viewport;
-}
-@position-try --dsh-rewind-below-window {
-  position-area: none;
-  top: max(12px, calc(anchor(bottom) + 4px));
-  bottom: 12px;
-  left: 12px;
-  right: 12px;
-  margin: 0;
-  align-self: start;
-  justify-self: safe end;
-}
-@position-try --dsh-rewind-below-opposite {
-  top: max(12px, var(--dsh-frame-overlay-top, 12px));
-  bottom: max(12px, calc(anchor(top) + 4px));
-  align-self: end;
-}
-@position-try --dsh-rewind-window {
-  position-area: none;
-  top: max(12px, var(--dsh-frame-overlay-top, 12px));
-  bottom: max(12px, calc(anchor(top) + 4px));
-  left: 12px;
-  right: 12px;
-  margin: 0;
-  align-self: safe end;
-  justify-self: safe end;
-}
-@position-try --dsh-rewind-opposite {
-  top: max(12px, calc(anchor(bottom) + 4px));
-  bottom: 12px;
-  align-self: start;
-}
-@position-try --dsh-rewind-wide-opposite {
-  top: max(12px, calc(anchor(bottom) + 4px));
-  bottom: 12px;
-  left: 12px;
-  right: 12px;
-  align-self: start;
-  justify-self: safe end;
-}
-@position-try --dsh-rewind-tall {
-  position-area: none;
-  top: max(12px, var(--dsh-frame-overlay-top, 12px));
-  bottom: 12px;
-  left: max(12px, anchor(left));
-  right: 12px;
-  margin: 0;
-  align-self: safe start;
-  justify-self: start;
-}
-@position-try --dsh-rewind-viewport {
-  position-area: none;
-  inset: max(12px, var(--dsh-frame-overlay-top, 12px)) 12px 12px;
-  margin: 0;
-  align-self: safe start;
-  justify-self: safe end;
 }
 .dsh-rewind-popover-title {
   font-size: 12px;
@@ -213,7 +143,7 @@ export const STYLE = `
   text-align: left;
   cursor: pointer;
 }
-.dsh-rewind-popover-option:hover {
+.dsh-rewind-popover-option:hover:not(:disabled) {
   background: var(--dsw-alias-interactive-bg-hover);
 }
 /* Arrow navigation moves real focus, so the focused row carries the pointer's
@@ -225,8 +155,11 @@ export const STYLE = `
   outline: none;
 }
 .dsh-rewind-popover-option:disabled {
-  opacity: 0.4;
   cursor: default;
+}
+/* Mute the disabled label, not the hint that carries the probe's reason. */
+.dsh-rewind-popover-option:disabled .dsh-rewind-popover-option-label {
+  color: var(--dsw-alias-label-tertiary);
 }
 .dsh-rewind-popover-option-label {
   font-weight: 500;
@@ -235,6 +168,13 @@ export const STYLE = `
   font-size: 12px;
   line-height: 16px;
   color: var(--dsw-alias-label-tertiary);
+}
+/* The both row's hint is the probe's status line: keep it on one line so the
+   settle cannot resize the panel. */
+.dsh-rewind-popover-option-status {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .dsh-rewind-popover-impact {
   margin: 4px 0 10px;
@@ -289,6 +229,54 @@ export const STYLE = `
 }
 .dsh-rewind-popover-ghost:active {
   background: var(--dsw-alias-interactive-bg-active);
+}
+
+.dsh-rewind-guard-hint {
+  position: fixed;
+  z-index: 1000;
+  max-width: min(440px, calc(100vw - 24px));
+  padding: 8px 12px;
+  border: 0;
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-specific-menu, var(--dsw-alias-bg-layer-3));
+  backdrop-filter: var(--dsw-menu-backdrop-filter);
+  isolation: isolate;
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
+  box-shadow: var(--dsw-elevation-panel);
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-primary);
+  pointer-events: none;
+}
+
+/* ---- Plugin configuration form ---- */
+/* Only the card's own controls: the two switch rows, their hints, and the divider. */
+.dsh-rewind-settings-divider {
+  border-top: 1px solid var(--dsw-alias-border-l2);
+}
+.dsh-rewind-settings-section {
+  display: grid;
+  gap: 6px;
+  padding: 12px 0;
+}
+.dsh-rewind-settings-toggle-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--dsw-alias-label-primary);
+}
+.dsh-rewind-settings-toggle-label {
+  flex: 1;
+  min-width: 0;
+}
+.dsh-rewind-settings-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--dsw-alias-label-tertiary);
 }
 
 /* ---- Edit-and-resend composer ----
@@ -686,35 +674,5 @@ export const STYLE = `
   line-height: 18px;
   color: var(--dsw-alias-label-primary);
   pointer-events: none;
-}
-
-/* ---- Plugin configuration form ---- */
-/* Only the card's own controls: the two switch rows, their hints, and the divider. */
-.dsh-rewind-settings-divider {
-  border-top: 1px solid var(--dsw-alias-border-l2);
-}
-.dsh-rewind-settings-section {
-  display: grid;
-  gap: 6px;
-  padding: 12px 0;
-}
-.dsh-rewind-settings-toggle-row {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  font-size: 13px;
-  line-height: 1.5;
-  color: var(--dsw-alias-label-primary);
-}
-.dsh-rewind-settings-toggle-label {
-  flex: 1;
-  min-width: 0;
-}
-.dsh-rewind-settings-hint {
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--dsw-alias-label-tertiary);
 }
 `

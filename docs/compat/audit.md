@@ -14,7 +14,7 @@
 > does, is in [design boundaries](../boundaries.md); this file records the
 > compatibility findings against it.
 >
-> Targeted version: npm `@deepseek-ai/*@0.2.2-rc.5` (the last verified release).
+> Targeted version: npm `@deepseek-ai/*@0.3.0-rc.3` (the last verified release).
 > Source reference: the upstream [github.com/deepseek-ai/deepseek-harness](https://github.com/deepseek-ai/deepseek-harness).
 > Version alignment: see `docs/release/release.md`.
 
@@ -25,13 +25,12 @@ The plugin targets one channel and reads the targeted version's shape only (no
 
 | Seam | Implementation |
 | --- | --- |
-| Host session log | `session.snapshotEvents()` |
+| Host session log | `session.readEvents()` |
 | Host working directory | `ctx.workingDirectory.ensure(agent)` — the base the fs tools resolve against |
-| Client chat snapshot | `uiConversation` `chat` view (`chatSnapshotOf`) |
 | Client composer refill | `conversation.input.setDraft` facade, else the `[data-composer-input]` DOM fill |
 | Client image restore | `SessionFace.readAttachment` (complete `ImageAttachmentRef`) + `conversation.createDrafts(..., uploadImages)` |
 | Client settings card | entry form via `ctx.configForms.get(entryId)` (`plugins.bundle.config`) |
-| Client message action | default-priority chat-node entry takeover (row `actions` prop + `extraActions`); pending bubbles matched in the session DOM |
+| Client message action | user rows via the official `conversation.chat.user-actions` slot (owner `messageId`; host resolves seq); steering rows via default-priority chat-node entry takeover (row `actions` + `extraActions`); pending bubbles matched in the session DOM |
 
 **Admission.** DSH reads `engines.dsh` alone when a manifest declares it, and the
 `@deepseek-ai/dsh-*` peers only when it does not (both under `includePrerelease`), re-checking
@@ -42,12 +41,12 @@ adapted line: a runtime outside it is refused at load rather than admitted into 
 
 | Invariant | Meaning | Probe |
 |---|---|---|
-| I1 log replayability | A rewound log passes token-meter replay and `Session.create` (the resume-preflight validation) without throwing | `compat-invariants` I1, `compact-compat` |
+| I1 log replayability | A rewound log passes token-meter replay and the SessionData construction path (`checkSessionLog` + `Session.fromData`, the resume-preflight validation) without throwing | `compat-invariants` I1, `compact-compat` |
 | I2 surface consistency | After a cut, the surface has no duplicate nodes, every node exists in the log, the withdrawn target never returns, and `deriveMessages()` is legal | `compat-invariants` I2 |
 | I3 step/turn structure | Client turn-tail ordering, unique `step/start` (real turns), no ghost turns; the `user/message` rewind marker adds no step frame | `compat-invariants` I3, `helpers.assertTurnTailOrdering` |
 | I4 fold-service safety | stats / title / goal / projection fold a marker-bearing log without throwing, with predictable values | `compat-invariants` I4, `compat-gaps` G4 |
 | I5 compact interop | A tool call orphaned by a cancelled turn is pair-balanced once shadowed by a rewind; a rewind across a compaction checkpoint is refused; rewind-then-compact stays legal | `compat-interop` I5, `compact-compat` |
-| I6 tool pipeline | checkpoint capture (a dense manifest at `agent/pre-step`, first touch at `tools/execute`) and restore are correct for `write` / `edit`, and cancellation timing never hangs. (`str_replace_editor` is a standalone package for custom compositions and is mounted in no shipped composition, so it is not tracked; a composition that mounts it leaves its edits outside restore coverage) | `verify-host` 2–9 |
+| I6 tool pipeline | checkpoint capture (a dense manifest at `agent/pre-step`, first touch at `tools/execute`) and restore are correct for the tracked write-class tools (`TRACKED_TOOLS`), and cancellation timing never hangs. (`str_replace_editor` is a standalone package for custom compositions and is mounted in no shipped composition, so it is not tracked; a composition that mounts it leaves its edits outside restore coverage) | `verify-host` 2–9, `engine-contract` apply_patch |
 | I7 client ordering | A log carrying tool turns and rewind markers (a single `user/message` replace) satisfies the client builder ordering | `compat-interop` I7 |
 | I8 runtime safety | `rewind` / `compact` combinations never leave a dangling step/turn frame | `compat-interop` R-OPENSTEP, `compact-compat` |
 | I9 tool-update projection | `Session.toolHistory()` folds the whole log, so a withdrawn `tool-addition` stays recorded; after a withdrawal no `tool-addition` / `tool-removal` block reaches the provider and the current declarations stay complete | `compat-tool-updates` I9 |
@@ -66,12 +65,12 @@ so a cut is a visible user turn with the constant `(empty message)` placeholder
 no behavioral side effect. **Stance:** no compensation; old marker shapes stay
 readable.
 
-**U2 · Upstream inconsistency — no user-row action slot; maintenance watch.**
-Assistant rows have `conversation.chat.assistant-actions`; user / steering rows
-have no counterpart, and an unread steering bubble has no component at all.
-**Impact:** none on behavior — the durable action is injected through the row
-entry's own `component` and `actions` row, closer to the official path and
-lighter than a DOM pass. **Stance:** keep the takeover.
+**U2 · Upstream gap — no action seat on steering rows; maintenance watch.**
+Durable user rows have `conversation.chat.user-actions` and the plugin seats its
+action there. Steering rows have no counterpart, and an unread steering bubble
+is not a slot entry. **Impact:** none — the user action no longer depends on the
+row component; steering keeps the takeover, pending keeps the DOM layer.
+**Stance:** slot for user rows; takeover/DOM elsewhere.
 
 **U3 · Upstream constraint — private seam, maintenance watch.**
 `isVisibleChatNode` drives order, grouping, turn navigation and presentation but
@@ -82,10 +81,10 @@ display artifact is the Turn rail's unloaded mark; nothing else is user-visible.
 **Stance:** keep the wrapper; no DOM fallback.
 
 **U4 · Upstream issue — no plugin impact.**
-The synchronous reads are deprecated with no in-process replacement; the paged
-route exists only on the Remote surface. **Impact:** none — the plugin keeps the
-deprecated reads under the grace period and adds no index. **Stance:** none;
-revisit if the grace period ends.
+The synchronous reads are deprecated with no synchronous in-process
+replacement; an asynchronous full-range `Session.readEvents()` exists, and the
+paged route exists only on the Remote surface. **Impact:** none — the plugin
+reads through `readEvents()` and adds no index. **Stance:** none.
 
 **U5 · Plugin design — external-editor write, not a limitation.**
 A restore writes through plain `node:fs` with the host user's existing
@@ -110,9 +109,9 @@ pre-refusal was reverted).
 **U8 · Upstream limitation — shared by every command-seam plugin.**
 `PopupSelectController.settle()` restores composer focus unconditionally, and
 command descriptions are a closed allowlist while no host command output is
-localized. **Impact:** any plugin using the command seam hits this; this plugin
-keeps its own capture-phase panel and host dictionary. **Stance:** no
-compensation.
+localized. **Impact:** any plugin using the host command seam hits this; this
+plugin keeps its own capture-phase panel and registers no host command, so the
+limitation does not apply to it. **Stance:** no compensation.
 
 **U9 · Upstream design — not plugin-specific.**
 A nearer physical copy wins over a peer declaration, and a range is not a
@@ -121,17 +120,29 @@ only an install that shadows an older copy is affected; true of any plugin.
 **Stance:** keep the floor; never treat the range as enforcement.
 
 **U10 · Upstream defect — no longer used, no plugin impact.**
-`connection.rpc.handle` registers through the Connection owner's context, which
-injects only `credentials`. **Impact:** none now — the two read-only queries use
-exact `/api` routes and never read `owner.webServer`. **Stance:** no
+`connection.rpc.handle` registers through the Connection owner's context rather
+than the caller's. **Impact:** none now — the v1 contract routes use exact
+`/api` routes and never read `owner.webServer`. **Stance:** no
 compensation; reported upstream.
 
 **U11 · Upstream constraint — display only, paged loading.**
 `paginate` counts append-origin messages, not `visibility`; hidden rows keep
 `hasMore` true. **Impact:** when the target predates the loaded window, the
 transcript cannot show the target until earlier history is paged in — display
-only, no data loss. **Stance:** no host patch; one manual load starts the
-paging.
+only, no data loss. **Stance:** no host patch; automatic prefetch, manual
+control as fallback.
+
+**U12 · Upstream limitation — duplicate inserts block configuration saves.**
+`ConfigEditor` resolves one entry id differently on read and write: the running
+entry is the last insert, while a save is compared against the first. A save
+whose value differs from that first insert is refused, even with no home patch
+or CLI overlay. **Impact:** the component runs while its configuration is
+readable but not writable. **Stance:** no plugin patch; reported upstream.
+
+**U13 · Upstream constraint — a user-action entry carries identity only.**
+The action therefore seeds the target text from the client chat store (`useChat`,
+node `data.content`), with the preview text as fallback. **Impact:** none on the
+normal path — the line is filled before the popover opens. **Stance:** seed locally.
 
 ## Verification coverage
 
@@ -149,10 +160,9 @@ These are paths verified manually or not yet in CI, not known-broken behavior.
 - **Real LLM streaming / auto title (L2 stubbed)**, and
   **`session-reference`'s `SessionReferenceResolver.prepare`** (needs a full session-query
   service; its data base is already covered by the G1 probe).
-- **Real HTTP carrier and browser authentication**: `verify-host` mounts the real
-  `HostConnectionService` and drives the exact `/api` routes through its shared Fetch handler;
-  the HTTP bridge, browser cookie authentication and the served page are verified manually on
-  a live Web host, not in CI.
+- **Real HTTP carrier and browser authentication**: `verify-host` drives the exact `/api`
+  routes through a minimal Fetch registry; the real HTTP bridge, browser authentication and
+  the served page are verified manually on a live Web host, not in CI.
 - **Policy-enabled restore sync**: the compensation is checked by its `fs/observed` emissions,
   not by a following write under the re-enabled policy.
 

@@ -6,21 +6,313 @@ and the release steps are documented in
 
 <!-- Release notes for v0.15.0 and earlier live in the GitHub Releases. -->
 
-## [Unreleased]
+## [0.29.0] - 2026-12-17
 
-> 适配 DSH `>=0.2.2-rc.1 <0.3.0-0`
+> 适配 DSH `>=0.3.0-rc.1 <0.4.0-0`
 
 ### 新功能
 
-- **消息气泡新增「编辑并重发」**：自己发出的每条消息，↶ 回退按钮右侧多一个铅笔按钮。点开是编辑面板，改完直接撤回这条消息之后的全部对话并按新内容重新发送，不必先回退、再把文字搬回输入框改、再发一次。面板里同样可以选「只回滚消息 / 连文件一起回滚」，文件清单复用回退面板的影响预览（影响清单可展开逐条查看）。发送失败时面板不关闭，改好的文字不会丢。
-- 撤回仍走原来那条「只追加遮蔽标记」的执行路径：不新建会话、不改写日志、会话 ID 不变。铅笔只出现在自己发出的普通消息上，插话（steering）行只保留 ↶。
-- **编辑面板支持粘贴 / 拖入图片**：截图后直接在面板里粘贴，或把图片文件拖进面板，缩略图排在输入框下方、可逐张移除；发送时图片经宿主自己的草稿附件通道随修改内容一起发出，发送失败时文字和图片都留在面板里。
+- **底座升级到上游 v0.28.1**：适配 DSH `0.3.0-rc.3`。一并带入上游 0.23.0–0.28.1 的全部改进：v1 preview/commit 契约（支持 `messageId` 定位）、`/rewind`、`/undo` 改由客户端注册并支持命令让位与接管、用户消息动作改挂官方 `conversation.chat.user-actions` 槽、`apply_patch` 改动进入检查点、弹窗改为按实际几何定位（Firefox/窄窗口不再裁出屏幕）、side 会话与子代理不显示回退入口、远端执行宿主上的编辑不再写入本机检查点、快照自动清理简化为每挂载一次等。
+- **编辑并重发（fork 自定义，重新落到新架构上）**：自己发出的消息上、↶ 右边多一个 **✏**（注册在官方 user-actions 槽里的独立动作）。点开是编辑面板，改完直接撤回这条消息之后的全部对话并按修改后的内容重新发送；面板保留上游的「连文件一起回滚」胶囊与逐条文件清单。只有自己的普通消息有铅笔，steering 行只保留 ↶。
+- **原图保留**：编辑一条带图片的消息时，原图以缩略图出现在输入框下方，可逐张移除，重发时保留未被移除的原图（字节读不出来的原图走宿主引用回填兜底）。
+- **面板贴图**：截图后直接在面板里粘贴（⌘/Ctrl+V），或把图片文件拖进面板；缩略图可逐张移除，发送时经宿主草稿附件通道（`createDrafts` + `addAttachments`）随文字一起发出。
+- **撤回影响预览**：面板顶部显示这条消息之后还会被撤回的 **N 条消息**；文件改动数在工具栏胶囊上，展开可看逐条路径与还原/删除标签。
+- **编辑期间的并发保护**：打开面板时记录当时会话的 `headSeq`。发送前若会话已有新内容，提交会停下并提示，**文字与图片都保留**；再点一次发送才按最新内容撤回。提交时宿主仍以 `headSeq` 校验，竞态变化返回 `head-changed`，同样不丢内容。
+- **包名**：`@qyy2005/dsh-rewind`，版本 `0.29.0`；`cordis.patch.yml` 的 row id 保持 `dsh-rewind-plugin`，已安装 profile 的配置条目、设置卡与样式标记不需要迁移。
+
+**Full Changelog**: https://github.com/qyy2005/dsh-rewind/compare/v0.28.1...v0.29.0
+
+## [0.28.1] - 2026-12-17
+
+> 适配 DSH `>=0.3.0-rc.1 <0.4.0-0`
+
+### 问题修复
+
+- **回退面板在后台探测返回后不再闪烁。** 此前“回退对话和文件”一项会在探测结果到达时被替换成提示框，整个步骤重建、面板高度跟着变化；现在这一项在任何状态下都保持挂载，只更新提示文案与禁用状态，状态提示固定为单行。 @SiriLee
+- **没有检查点的目标不再按当前开关显示不同原因。** 此前 `fileCheckpointingEnabled` 为关时，缺少快照会显示“检查点已关闭”；该开关只影响之后的采集，现在原因固定为“此消息没有快照”。 @SiriLee
 
 ### 其他变更
 
-- **包名改为 `@qyy2005/dsh-rewind`。** 本仓库是自己的 fork（上游为 `SiriLee/dsh-rewind`），插件列表里不再与官方的 `dsh-rewind-plugin` 重名。`cordis.patch.yml` 的 row `name` 同步改为新包名；row `id` 仍是 `dsh-rewind-plugin`，已安装 profile 的配置条目、设置卡片与 `<style data-plugin>` 标记继续按原 id 解析，行为与升级前一致。
+- **兼容性目标对齐 DSH `0.3.0-rc.3`。** 审计目标与 `@deepseek-ai/*` 开发依赖升到 rc.3（途中经过 rc.2）；两个版本都未改动本插件依赖的接口，`engines.dsh` 与 peers 范围保持 `>=0.3.0-rc.1 <0.4.0-0` 不变。 @SiriLee
 
-**Full Changelog**: https://github.com/qyy2005/dsh-rewind/compare/v0.22.2...vNEXT
+---
+
+> DSH `>=0.3.0-rc.1 <0.4.0-0` supported
+
+### Bug Fixes
+
+- **The rewind panel no longer flickers when the background probe answers.** The "rewind conversation and files" entry used to be replaced by a note box once the probe answered, rebuilding the whole step and changing the panel height; the entry now stays mounted in every state, with only its hint and disabled flag updated, and the status hint is pinned to one line. @SiriLee
+- **A target without a checkpoint no longer shows a different reason depending on the current switch.** When `fileCheckpointingEnabled` was off, a missing snapshot reported "checkpointing is off"; the switch only governs future captures, so the reason is now always "no snapshot for this message". @SiriLee
+
+### Chores
+
+- **Align the compatibility target with DSH `0.3.0-rc.3`.** The audit target and the `@deepseek-ai/*` devDependencies move to rc.3 (passing through rc.2); neither release changes an interface this plugin uses, and the `engines.dsh` and peer ranges stay `>=0.3.0-rc.1 <0.4.0-0`. @SiriLee
+
+**Full Changelog**: https://github.com/SiriLee/dsh-rewind/compare/v0.28.0...v0.28.1
+
+## [0.28.0] - 2026-12-12
+
+> 适配 DSH `>=0.3.0-rc.1 <0.4.0-0`
+
+本版汇总了自 `v0.26.0` 以来的主要变更。
+
+### 新增功能
+
+- **v1 可以用 `messageId` 指定回退目标，用户消息的回退按钮改挂官方动作槽。** `/v1/preview` 与 `/v1/commit` 接受 `seq` 或 `messageId`（二选一），未知 id 返回 `target-missing`；持久化用户消息的回退按钮注册在 `conversation.chat.user-actions`，与 Copy 等官方动作同列，并可与其他插件贡献的用户消息动作共存。steering 行仍走 takeover，未读 steering 仍走 DOM 层。（#112）@SiriLee
+
+### 问题修复
+
+- **实验性远程环境中的文件编辑不再写入本机检查点。** `write` / `edit` / `apply_patch` 绑定到远端 environment 时跳过 first-touch 采集，文件回退只覆盖本机文件，避免把远端编辑按同名本地路径记录、回退时还原错文件。 @SiriLee
+- **回退面板在 Firefox 与窄窗口中不再可能被裁出屏幕。** 定位改为按触发按钮与面板的实际尺寸计算：打开时选定上/下方向，滚动、缩放和面板尺寸变化时跟随触发按钮，并保持水平方向在窗口内；Firefox 专用的视口保护与 CSS anchor 依赖一并移除。（#114）@SiriLee
+- **从官方用户消息槽打开面板时，目标文本不再短暂为空。** 点击时从会话 chat store 读取该用户消息的文本块并预先填充，缺失时回退到 preview 返回的文本。 @SiriLee
+- **手机端回退后不再出现键盘已弹出、输入框却被遮住的状态。** 移动端不再自动聚焦输入框，遵循 DSH 的文本输入焦点策略，由用户点击唤起键盘；桌面端仍在回退后交还焦点。 @SiriLee
+- **客户端 locale 命名空间改为 `dsh-rewind`，不再占用通用名 `rewind`。** 官方曾在 `0.3.0-alpha.1` 线提供 `@deepseek-ai/dsh-client-ui-rewind`（fork 式撤回）这一可选插件，与本插件共用该命名空间；该插件在 `0.3.0-rc.1` 已不再提供，本插件仍保持独立命名空间。 @SiriLee
+- **user 行回退按钮跟随语言切换刷新。** 按钮注册声明了 locale 座位，切换语言时按钮文案即时更新。 @SiriLee
+- **side 会话不再显示回退按钮。** 与 subagent 一样，side 会话被排除在回退入口之外；命令、user 行按钮和 steering takeover 共用该判断。 @SiriLee
+
+### 其他变更
+
+- **兼容性目标对齐 DSH `0.3.0-rc.1`。** `engines.dsh` 与 `@deepseek-ai/dsh-*` peers 改为 `>=0.3.0-rc.1 <0.4.0-0`，0.2.x 线宿主在加载阶段被拒绝；`tools/execute` 跟随 exec-host 重命名改为读取 `exec.host`，绑定远端执行宿主的写操作仍不会写入本机检查点。 @SiriLee
+
+---
+
+> DSH `>=0.3.0-rc.1 <0.4.0-0` supported
+
+This release summarizes the main changes since `v0.26.0`.
+
+### New Features
+
+- **v1 can target a rewind by `messageId`, and the user-message action now seats in the official slot.** `/v1/preview` and `/v1/commit` accept exactly one of `seq` or `messageId`, and an unknown id returns `target-missing`; durable user rows register the button in `conversation.chat.user-actions`, alongside Copy and other user-message actions, so multiple plugins can contribute to the same row. Steering rows keep the takeover, and unread steering keeps its DOM layer. (#112) @SiriLee
+
+### Bug Fixes
+
+- **File edits made in an experimental remote environment no longer enter this machine's checkpoints.** A `write` / `edit` / `apply_patch` call bound to a remote environment skips first-touch capture, so file rewind covers local files only and cannot restore a local file from a remote edit that merely shared its path. @SiriLee
+- **The rewind panel can no longer be clipped off-screen in Firefox or narrow windows.** Placement is calculated from the trigger and panel geometry: the open picks the above/below side, follows the trigger through scroll, resize and panel-size changes, and keeps the panel horizontally inside the window; the Firefox-specific viewport guard and the CSS anchor dependency are gone. (#114) @SiriLee
+- **Opening the panel from the official user-message slot no longer leaves the target line briefly empty.** The click reads the message's text blocks from the session chat store and seeds the line before the popover opens, falling back to the preview text when the node is unavailable. @SiriLee
+- **The composer no longer stays hidden under the keyboard after a rewind on phones.** Mobile leaves text-input focus to the user's tap, following DSH's text-input focus policy; desktop still returns focus after a rewind. @SiriLee
+- **The client locale namespace moves to `dsh-rewind`, leaving the generic `rewind` name alone.** DSH offered `@deepseek-ai/dsh-client-ui-rewind` (fork-based retract) as an optional plugin for the `0.3.0-alpha.1` line, and it shared that namespace; the plugin is no longer offered in `0.3.0-rc.1`, and this one keeps a namespace of its own. @SiriLee
+- **The user-row rewind action follows a live language switch.** The action declares the slot's locale seat, so its copy updates when the language changes. @SiriLee
+- **Side conversations no longer show the rewind action.** Like subagents, side conversations are excluded from every rewind entry; the command, user-row action, and steering takeover share the check. @SiriLee
+
+### Chores
+
+- **Align the compatibility target with DSH `0.3.0-rc.1`.** `engines.dsh` and the `@deepseek-ai/dsh-*` peers move to `>=0.3.0-rc.1 <0.4.0-0`, so 0.2.x-line hosts are refused at load; first-touch capture follows the exec-host rename to `exec.host`, so writes bound to a remote execution host stay out of local checkpoints. @SiriLee
+
+**Full Changelog**: https://github.com/SiriLee/dsh-rewind/compare/v0.26.0...v0.28.0
+
+## [0.28.0-alpha.1] - 2026-12-12
+
+> 适配 DSH `>=0.3.0-alpha.1 <0.4.0-0`（内测版）
+
+### 问题修复
+
+- **手机端回退后不再出现键盘已弹出、输入框却被遮住的状态。** 移动端不再自动聚焦输入框，遵循 DSH 的文本输入焦点策略，由用户点击唤起键盘；桌面端仍在回退后交还焦点。 @SiriLee
+- **不再与官方 `@deepseek-ai/dsh-client-ui-rewind` 的 locale 命名空间冲突。** 客户端 locale 命名空间从 `rewind` 改为 `dsh-rewind`；两者同时启用时，user 行会分别出现“原地回退”和“fork 撤回”两个入口。 @SiriLee
+- **user 行回退按钮跟随语言切换刷新。** 按钮注册声明了 locale 座位，切换语言时按钮文案即时更新。 @SiriLee
+- **side 会话不再显示回退按钮。** 与 subagent 一样，side 会话被排除在回退入口之外；命令、user 行按钮和 steering takeover 共用该判断。 @SiriLee
+
+### 其他变更
+
+- **兼容性目标对齐 DSH `0.3.0-alpha.1`。** `engines.dsh` 与 `@deepseek-ai/dsh-*` peers 改为 `>=0.3.0-alpha.1 <0.4.0-0`；`tools/execute` 跟随 exec-host 重命名改为读取 `exec.host`，绑定远端执行宿主的写操作仍不会写入本机检查点。 @SiriLee
+
+---
+
+> DSH `>=0.3.0-alpha.1 <0.4.0-0` supported. Internal alpha.
+
+### Bug Fixes
+
+- **The composer no longer stays hidden under the keyboard after a rewind on phones.** Mobile leaves text-input focus to the user's tap, following DSH's text-input focus policy; desktop still returns focus after a rewind. @SiriLee
+- **No longer collides with the official `@deepseek-ai/dsh-client-ui-rewind` locale namespace.** The client locale namespace moves from `rewind` to `dsh-rewind`; with both enabled, a user row offers the in-place rewind and the fork-based retract side by side. @SiriLee
+- **The user-row rewind action follows a live language switch.** The action declares the slot's locale seat, so its copy updates when the language changes. @SiriLee
+- **Side conversations no longer show the rewind action.** Like subagents, side conversations are excluded from every rewind entry; the command, user-row action, and steering takeover share the check. @SiriLee
+
+### Chores
+
+- **Align the compatibility target with DSH `0.3.0-alpha.1`.** `engines.dsh` and the `@deepseek-ai/dsh-*` peers move to `>=0.3.0-alpha.1 <0.4.0-0`; first-touch capture follows the exec-host rename to `exec.host`, so writes bound to a remote execution host stay out of local checkpoints. @SiriLee
+
+**Full Changelog**: https://github.com/SiriLee/dsh-rewind/compare/v0.27.0-alpha.1...v0.28.0-alpha.1
+
+## [0.27.0-alpha.1] - 2026-12-06
+
+> 适配 DSH `>=0.2.3-alpha.4 <0.3.0-0`（内测版）
+
+### 新增功能
+
+- **v1 可以用 `messageId` 指定回退目标，用户消息的回退按钮改挂官方动作槽。** `/v1/preview` 与 `/v1/commit` 接受 `seq` 或 `messageId`（二选一），未知 id 返回 `target-missing`；持久化用户消息的回退按钮现在注册在 `conversation.chat.user-actions`，与 Copy 等官方动作同列，并可与其他插件贡献的用户消息动作共存。steering 行仍走 takeover，未读 steering 仍走 DOM 层。（#112）@SiriLee
+
+### 问题修复
+
+- **实验性远程环境中的文件编辑不再写入本机检查点。** `write` / `edit` / `apply_patch` 绑定到远端 environment 时跳过 first-touch 采集，文件回退只覆盖本机文件，避免把远端编辑按同名本地路径记录、回退时还原错文件。 @SiriLee
+- **回退面板在 Firefox 与窄窗口中不再可能被裁出屏幕。** 定位改为按触发按钮与面板的实际尺寸计算：打开时选定上/下方向，滚动、缩放和面板尺寸变化时跟随触发按钮，并保持水平方向在窗口内；Firefox 专用的视口保护与 CSS anchor 依赖一并移除。（#114）@SiriLee
+- **从官方用户消息槽打开面板时，目标文本不再短暂为空。** 点击时从会话 chat store 读取该用户消息的文本块并预先填充，缺失时回退到 preview 返回的文本。 @SiriLee
+
+### 其他变更
+
+- **兼容性目标对齐 DSH `0.2.3-alpha.4`。** 审计目标与 `@deepseek-ai/*` 开发依赖升到 0.2.3-alpha.4；`engines.dsh` 与 `@deepseek-ai/dsh-*` peers 下限改为 `>=0.2.3-alpha.4 <0.3.0-0`，旧宿主在加载阶段被拒绝。（#112）@SiriLee
+
+---
+
+> DSH `>=0.2.3-alpha.4 <0.3.0-0` supported. Internal alpha.
+
+### New Features
+
+- **v1 can target a rewind by `messageId`, and the user-message action now seats in the official slot.** `/v1/preview` and `/v1/commit` accept exactly one of `seq` or `messageId`, and an unknown id returns `target-missing`; durable user rows register the button in `conversation.chat.user-actions`, alongside Copy and other user-message actions, so multiple plugins can contribute to the same row. Steering rows keep the takeover, and unread steering keeps its DOM layer. (#112) @SiriLee
+
+### Bug Fixes
+
+- **File edits made in an experimental remote environment no longer enter this machine's checkpoints.** A `write` / `edit` / `apply_patch` call bound to a remote environment skips first-touch capture, so file rewind covers local files only and cannot restore a local file from a remote edit that merely shared its path. @SiriLee
+- **The rewind panel can no longer be clipped off-screen in Firefox or narrow windows.** Placement is calculated from the trigger and panel geometry: the open picks the above/below side, follows the trigger through scroll, resize and panel-size changes, and keeps the panel horizontally inside the window; the Firefox-specific viewport guard and the CSS anchor dependency are gone. (#114) @SiriLee
+- **Opening the panel from the official user-message slot no longer leaves the target line briefly empty.** The click reads the message's text blocks from the session chat store and seeds the line before the popover opens, falling back to the preview text when the node is unavailable. @SiriLee
+
+### Chores
+
+- **Align the compatibility target with DSH `0.2.3-alpha.4`.** The audit target and the `@deepseek-ai/*` devDependencies move to 0.2.3-alpha.4; the `engines.dsh` and `@deepseek-ai/dsh-*` peer floors move to `>=0.2.3-alpha.4 <0.3.0-0`, so older hosts are refused at load. (#112) @SiriLee
+
+**Full Changelog**: https://github.com/SiriLee/dsh-rewind/compare/v0.26.0...v0.27.0-alpha.1
+
+## [0.26.0] - 2026-12-01
+
+> 适配 DSH `>=0.2.2-rc.1 <0.3.0-0`
+
+### 新增功能
+
+- **第三方可以只接管消息行内的回退按钮，并打开引擎的完整面板。** `ctx.dshRewind.buttons.takeover()` 同步隐藏原生行内按钮并返回可释放的权限；自己的按钮通过 `buttons.open({ sessionId, seq, anchor })` 打开引擎面板，preview/commit/回填仍由引擎执行。`takeover()` 可选，不调用时只是新增一个入口；full claim、命令面、pending retract、可见性与配置不受影响。（#108）@SiriLee
+
+---
+
+> DSH `>=0.2.2-rc.1 <0.3.0-0` supported
+
+### New Features
+
+- **A third-party plugin can take over only the message row's rewind button and open the engine's full panel.** `ctx.dshRewind.buttons.takeover()` synchronously hides the native inline action and returns a releasable permission; the plugin's own button opens the engine panel with `buttons.open({ sessionId, seq, anchor })`, and the engine still runs preview/commit/refill. The takeover is optional (without it the button is an additional trigger), and the full claim, command face, pending retract, visibility and configuration are unaffected. (#108) @SiriLee
+
+**Full Changelog**: https://github.com/SiriLee/dsh-rewind/compare/v0.25.1...v0.26.0
+
+## [0.25.1] - 2026-11-30
+
+> 适配 DSH `>=0.2.2-rc.1 <0.3.0-0`
+
+### 问题修复
+
+- **回退等待会话空闲的时间不再超过客户端超时。** 引擎原先最多等 15 秒，而客户端 8 秒就放弃；一个慢但有效的回退可能在客户端已报传输失败后才在宿主完成，重试又撞上 `head-changed`。默认等待降到 5 秒，给规划、响应与文件还原留出余量。 @SiriLee
+- **多视图页面里，回填不再找错会话的输入框。** 空草稿判断与 DOM 兜底原先取文档里的第一个输入框，可能读写到另一个会话；现在通过对话根节点的会话标记定位，回填、撤回、锚点与提示路径都使用已知的会话 id。 @SiriLee
+
+---
+
+> DSH `>=0.2.2-rc.1 <0.3.0-0` supported
+
+### Bug Fixes
+
+- **A rewind's wait for the session to go idle no longer outlasts the client's timeout.** The engine waited up to 15 seconds while the client gave up after 8, so a slow but valid rewind could finish on the host after the client had reported a transport failure, and a retry then hit `head-changed`. The default budget is now 5 seconds, leaving room for planning, the response and the file restore. @SiriLee
+- **On a multi-view page the refill no longer picks another session's composer.** The empty-draft guard and the DOM fallback took the first input field in the document, so they could read or write another session's composer; the lookup now goes through the conversation root's session marker, and the refill, retract, anchor and hint paths carry the known session id. @SiriLee
+
+**Full Changelog**: https://github.com/SiriLee/dsh-rewind/compare/v0.25.0...v0.25.1
+
+## [0.25.0] - 2026-11-28
+
+> 适配 DSH `>=0.2.2-rc.1 <0.3.0-0`
+
+### 新增功能
+
+- **文件检查点现在也记录 `apply_patch` 的改动。** 之前只记录 Write / Edit 的单个文件路径，用 `apply_patch` 新建、修改、移动或删除的文件不在记录里，回退时无法还原；现在按补丁头解析每个受影响的路径（包括尚不存在的目标），回退能还原更新并删除新建的文件。 @SiriLee
+
+### 其他变更
+
+- **兼容性目标对齐 DSH `0.2.3-alpha.3`。** 审计目标与 `@deepseek-ai/*` 开发依赖升到 0.2.3-alpha.3，客户端工具链随之改用 React 19；`engines.dsh` 范围保持 `>=0.2.2-rc.1 <0.3.0-0` 不变。 @SiriLee
+- **移除 `/snapshot-auto-cleanup` 命令及其手动清理入口。** 这是一条低频的手动触发渠道，却需要宿主侧的命令注册、参数解析、宿主文案和配置写入；移除后清理只保留自动路径，缩小宿主侧侵入面、减少维护面。需要调整清理行为时，直接在插件设置卡片或配置文件中修改开关与过期天数；要清理某个会话的快照，停止宿主后删除默认位于 `<dsh home>/rewind-snapshots/` 下的对应会话目录即可。（#104）@SiriLee
+- **移除自动清理的 24 小时节流配置与 `snapshot-cleanup-last-sweep.json` 状态文件。** 自动清理改为每次插件挂载后的第一次会话活动检查一次，并直接按失活天数清理，跨重启不再依赖磁盘计时；`autoSweepIntervalMs` 字段被移除（旧配置中的该字段会被忽略），旧的 `<dsh home>/snapshot-cleanup-last-sweep.json` 不再写入，可手动删除。（#104）@SiriLee
+
+---
+
+> DSH `>=0.2.2-rc.1 <0.3.0-0` supported
+
+### New Features
+
+- **File checkpoints now record `apply_patch` mutations too.** Only Write and Edit single-file paths were recorded before, so files created, updated, moved or deleted by `apply_patch` were missing from the record and could not be restored by a rewind; the plugin now parses each affected path from the patch headers (including destinations that do not exist yet), so a rewind restores the updates and deletes what was created. @SiriLee
+
+### Chores
+
+- **Align the compatibility target with DSH `0.2.3-alpha.3`.** The audit target and the `@deepseek-ai/*` devDependencies move to 0.2.3-alpha.3, and the client toolchain adopts React 19; the `engines.dsh` range stays `>=0.2.2-rc.1 <0.3.0-0`. @SiriLee
+- **Remove the `/snapshot-auto-cleanup` command and its manual cleanup entry.** The command was a low-frequency manual trigger that required host-side command registration, argument parsing, localized messages and config writes; removing it leaves the automatic path as the only cleanup surface, narrowing the host-side footprint and reducing maintenance. To adjust cleanup, edit the switch and cutoff in the plugin settings card or profile config; to clear a specific session's snapshots, stop the host and delete that session's directory under the default `<dsh home>/rewind-snapshots/` store. (#104) @SiriLee
+- **Remove the automatic cleanup's 24-hour throttle config and its `snapshot-cleanup-last-sweep.json` state file.** Cleanup now runs once per plugin mount, on the first session activity, and sweeps directly by idle days, so restarts no longer depend on an on-disk timer. `autoSweepIntervalMs` is retired (an old config's value is ignored), the old `<dsh home>/snapshot-cleanup-last-sweep.json` is no longer written and can be deleted manually. (#104) @SiriLee
+
+**Full Changelog**: https://github.com/SiriLee/dsh-rewind/compare/v0.24.1...v0.25.0
+
+## [0.24.1] - 2026-11-24
+
+> 适配 DSH `>=0.2.2-rc.1 <0.3.0-0`
+
+### 问题修复
+
+- **读到宿主同名命令时，只让出冲突的那一条，`/` 面板不再整体失效（#102）。** DSH 把客户端命令与宿主同名视为致命错误，一处冲突会丢掉整条 `/` 命令来源。本版在打开主视图会话或切换 agent preset 时读取宿主目录，按名字让位：宿主占用 `/rewind` 就让出 `/rewind`，`/undo` 与其余命令照常；宿主行照常显示，带参调用仍由宿主处理。读取失败或结果过期时沿用上次判断。 @SiriLee
+
+---
+
+> DSH `>=0.2.2-rc.1 <0.3.0-0` supported
+
+### Bug Fixes
+
+- **When the host catalog reports a same-name command, only that command yields; the `/` panel no longer disappears as a whole (#102).** DSH treats a client command that shares a host name as fatal, so one collision drops the entire `/` command source. This release reads the host catalog when the main-view session opens or its agent preset changes and yields per name: when the host owns `/rewind`, only `/rewind` is hidden, `/undo` and the rest keep working, and the host row remains with its argument-taking invocations still handled by the host. A failed or superseded read keeps the previous decision. @SiriLee
+
+**Full Changelog**: https://github.com/SiriLee/dsh-rewind/compare/v0.24.0...v0.24.1
+
+## [0.24.0] - 2026-11-23
+
+> 适配 DSH `>=0.2.2-rc.1 <0.3.0-0`
+
+### 新增功能
+
+- **其他插件可以新增、接管或隐藏回退命令。** 接管方可以加入自己的命令、替换 `/rewind` 与 `/undo`，或把这两条命令隐藏；接管结束时恢复为本插件的命令。文档已同步。（#101）@slev-agent @SiriLee
+
+### 其他变更
+
+- **`/rewind`、`/undo` 改由客户端注册。** 宿主现在只注册 `/snapshot-auto-cleanup`；`rewind` 这个名字不再由本插件独占。（#101）@slev-agent @SiriLee
+- **兼容性目标对齐 DSH `0.2.3-alpha.2`。** 审计目标与 `@deepseek-ai/*` 开发依赖升到 `0.2.3-alpha.2`，本插件依赖的接口未变；`engines.dsh` 范围保持 `>=0.2.2-rc.1 <0.3.0-0` 不变。 @SiriLee
+- **移除插件自带的 Node 下限。** 运行所需的 Node 版本改由 DSH 声明，插件不再单独限制。 @SiriLee
+
+---
+
+> DSH `>=0.2.2-rc.1 <0.3.0-0` supported
+
+### New Features
+
+- **Another plugin can add, take over, or hide the rewind commands.** The claimant can add its own commands, replace `/rewind` and `/undo`, or hide those two; ending the takeover restores this plugin's commands. The docs are updated. (#101) @slev-agent @SiriLee
+
+### Chores
+
+- **`/rewind` and `/undo` are registered by the client half now.** The host registers only `/snapshot-auto-cleanup`, and the `rewind` name is no longer exclusive to this plugin. (#101) @slev-agent @SiriLee
+- **Align the compatibility target with DSH `0.2.3-alpha.2`.** The audit target and the `@deepseek-ai/*` devDependencies move to `0.2.3-alpha.2`; the interfaces this plugin depends on are unchanged, and the `engines.dsh` range stays `>=0.2.2-rc.1 <0.3.0-0`. @SiriLee
+- **The plugin's own Node floor is gone.** The Node version is declared by DSH, so the plugin no longer restricts it separately. @SiriLee
+
+**Full Changelog**: https://github.com/SiriLee/dsh-rewind/compare/v0.23.0...v0.24.0
+
+## [0.23.0] - 2026-11-21
+
+> 适配 DSH `>=0.2.2-rc.1 <0.3.0-0`
+
+### 新增功能
+
+- **插件公开发布 v1 引擎契约，其他插件或界面可以按同一套路由驱动回退。** `GET /api/dsh-rewind/v1/health`、`POST /api/dsh-rewind/v1/preview`、`POST /api/dsh-rewind/v1/commit` 三个操作，`conversation` 与 `files` 两种效果可分别组合，错误码固定、只在主版本内兼容；契约与接入指南在仓库 `docs/contracts/` 下，不随包分发。本插件自己的按钮、命令与面板是它的第一个调用方。（#99）@slev-agent @SiriLee
+
+### 其他变更
+
+- **兼容性目标对齐 DSH `0.2.2-rc.5`。** 审计目标与 `@deepseek-ai/*` 开发依赖升到 rc.5（rc.4 对本插件只涉及版本号，rc.5 只改网页搜索默认），`engines.dsh` 范围保持 `>=0.2.2-rc.1 <0.3.0-0` 不变。 @SiriLee
+- **两处防御性加固。** 回退要撤回的文字与图片改为在回退执行前取好，不再依赖执行之后的那次读取；`/rewind` 的命令装饰被其他插件占用时只损失该提示，客户端其余部分照常装配。（#95）（#97）@abworks-dev
+
+---
+
+> DSH `>=0.2.2-rc.1 <0.3.0-0` supported
+
+### New Features
+
+- **The plugin now publishes a v1 engine contract, so other plugins or UIs can drive a rewind over the same routes.** `GET /api/dsh-rewind/v1/health`, `POST /api/dsh-rewind/v1/preview` and `POST /api/dsh-rewind/v1/commit` cover the `conversation` and `files` effects independently, with a fixed code set and compatibility only within the major version; the contract and its integration guide live under `docs/contracts/` and are not shipped in the tarball. The plugin's own button, commands and panel are its first caller. (#99) @slev-agent @SiriLee
+
+### Chores
+
+- **Align the compatibility target with DSH `0.2.2-rc.5`.** The audit target and the `@deepseek-ai/*` devDependencies move to rc.5 (rc.4 was a version-only release for this plugin, rc.5 only changes the web search default); the `engines.dsh` range stays `>=0.2.2-rc.1 <0.3.0-0`. @SiriLee
+- **Two defensive hardenings.** The text and images a rewind withdraws are captured before it runs instead of relying on the read that follows, and a `/rewind` command decoration taken by another plugin costs only that popup instead of aborting the client assembly. (#95) (#97) @abworks-dev
+
+**Full Changelog**: https://github.com/SiriLee/dsh-rewind/compare/v0.22.2...v0.23.0
 
 ## [0.22.2] - 2026-11-14
 

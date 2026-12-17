@@ -14,32 +14,23 @@
 
 import { SettingsFormModel, settingsNumberField, SettingsForm, SettingsValueField, Switch } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { SettingsFieldState, SettingsFormActions, SettingsFormLabels, SettingsFormShell } from '@deepseek-ai/dsh-client-ui-primitives'
-import type { InjectFace, LocaleNamespaceMap, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
-import type { RewindKey } from './locales.ts'
+import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+// Type-only: loads the `dsh-rewind` namespace augmentation from ./locales.ts.
+import type {} from './locales.ts'
 // Type-only: supplies the `plugins.bundle.config` slot declaration this card's
 // props are composed from (the same import the official bundle pages use).
 import type {} from '@deepseek-ai/dsh-client-ui-plugin-manager/client'
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
-  interface LocaleNamespaceMap {
-    /** The card reads the plugin's own `rewind` dictionary (see `./locales.ts`). */
-    rewind: RewindKey
-  }
-}
-
 /**
- * The dictionary namespace the card's copy comes from: the `rewind` namespace
+ * The dictionary namespace the card's copy comes from: the `dsh-rewind` namespace
  * the rest of the client plugin registers, which the slot registration declares
  * as its `locale`.
  */
-export const CARD_LOCALE_NS = 'rewind'
+export const CARD_LOCALE_NS = 'dsh-rewind'
 
 /**
- * The plugin entry whose form this is: the bundle's profile row id, the id the
- * host addresses the configuration by. It is the plain `dsh-rewind-plugin` from
- * `cordis.patch.yml`, not the scoped package name (`@qyy2005/dsh-rewind`): the
- * row id is what the settings service keys entries by, and keeping it stable
- * leaves an installed profile's configuration addressable across the rename.
+ * The plugin entry whose form this is: the bundle's package name, which is the
+ * profile entry id the host addresses the configuration by.
  */
 export const SETTINGS_ENTRY_ID = 'dsh-rewind-plugin'
 
@@ -266,6 +257,7 @@ export function SettingsCard(props: SettingsCardProps) {
 
 /** The face the slot registration injects into the card. */
 export interface SettingsCardFace extends SettingsFormActions {
-  readonly hooks: { readonly settingsCard: SettingsCardStore }
+  readonly hooks: {
+    readonly settingsCard: SettingsCardStore
+  }
 }
-

@@ -1,6 +1,8 @@
 /**
- * A2 element-tree mount: one extra action inside the official user/steering
- * message rows.
+ * A2 element-tree mount: one extra action inside the official steering row.
+ * Durable user rows use the official `conversation.chat.user-actions` slot
+ * (`./action.tsx`), so this private seam stays only where the harness has no
+ * action seat.
  *
  * The actions row is built by the official renderer, so the action can only be
  * added while that row is constructed. The mount takes over the slot entry's
@@ -22,15 +24,16 @@
  */
 
 import { cloneElement, Fragment, isValidElement, type ReactElement, type ReactNode } from 'react'
+import { rewindLog } from './log.ts'
 
 /** The keyed slot whose entries render one Chat row per node kind. */
 const CHAT_NODE_SLOT = 'conversation.chat.node'
 
-/** Row keys whose actions row carries the action (user and steering share one renderer). */
-const ROW_KEYS: ReadonlySet<string> = new Set(['user', 'steering'])
+/** The one row key this private seam still serves. */
+const ROW_KEY = 'steering'
 
 /**
- * The shipped user/steering rows register at the default priority. A shadow
+ * The shipped steering row registers at the default priority. A shadow
  * may sit in front and delegate by excluding its own identity, so only the
  * default-priority entry is safe to take over.
  */
@@ -48,15 +51,8 @@ export interface RowAction {
   readonly sessionId: string
   /** Durable log seq of the message. */
   readonly seq: number
-  /** Message time, epoch ms. */
-  readonly time: number
   /** The row's joined text — the Copy target, known only when the actions row is built. */
   readonly text: string
-  /**
-   * Node kind of the row. Only a durable `user` row can be edited and resent;
-   * a claimed `steering` row shares the renderer but offers the rewind only.
-   */
-  readonly kind: 'user' | 'steering'
 }
 
 /** Build the action element for one row; `null` leaves the actions row untouched. */
@@ -102,27 +98,22 @@ function rendererOf(component: unknown): Renderer | undefined {
 /** Read the row's addressing fields, or undefined when the node shape is not the expected one. */
 function targetOf(props: Record<string, unknown>): Omit<RowAction, 'text'> | undefined {
   const sessionId = props['sessionId']
-  const node = props['node'] as { readonly kind?: unknown; readonly data?: { readonly seq?: unknown; readonly time?: unknown } } | undefined
-  const data = node?.data
-  if (typeof sessionId !== 'string' || typeof data?.seq !== 'number' || typeof data.time !== 'number') return undefined
-  return {
-    sessionId,
-    seq: data.seq,
-    time: data.time,
-    kind: node?.kind === 'steering' ? 'steering' : 'user',
-  }
+  const data = (props['node'] as { readonly data?: { readonly seq?: unknown } } | undefined)?.data
+  if (typeof sessionId !== 'string' || typeof data?.seq !== 'number') return undefined
+  return { sessionId, seq: data.seq }
 }
 
 /**
  * Wrap one official renderer so the actions row it constructs gains the action.
  * The renderer is invoked directly instead of being rendered as an element:
  * only the element it returns exposes the actions constructor to rewrite. Safe
- * while the row renderer stays hook-free (the user/steering renderer is today).
+ * while the row renderer stays hook-free (the steering renderer is today).
  * @param official - the official renderer, called with the composed row props.
  * @param render - the action element factory.
+ * @param onFault - receives a failed action render (the row is still kept).
  * @returns the renderer that replaces the official one in the ledger.
  */
-function rowWithAction(official: Renderer, render: RowActionRenderer): Renderer {
+function rowWithAction(official: Renderer, render: RowActionRenderer, onFault: (error: unknown) => void): Renderer {
   return function RowWithAction(props: Record<string, unknown>): ReactNode {
     // Keep a host-supplied chain; a shadow's forwarded props may omit it.
     const row = official(typeof props['renderSlotChain'] === 'function'
@@ -143,8 +134,9 @@ function rowWithAction(official: Renderer, render: RowActionRenderer): Renderer 
         return cloneElement(actionsRow as ReactElement<{ extraActions?: ReactNode }>, {
           extraActions: <Fragment>{existing}{element}</Fragment>,
         })
-      } catch {
+      } catch (error) {
         // A failing action must leave the official actions row intact.
+        onFault(error)
         return actionsRow
       }
     }
@@ -153,7 +145,7 @@ function rowWithAction(official: Renderer, render: RowActionRenderer): Renderer 
 }
 
 /**
- * Take over the user/steering row components so every rendered row's actions row
+ * Take over the steering row component so every rendered row's actions row
  * carries `render`'s element.
  *
  * Ledger methods are always called on `slots` itself: the live service is a
@@ -174,11 +166,19 @@ export function installRowAction({ slots, render }: RowActionMount): () => void 
   /** Taken-over entries and the exact identity each replaced. */
   const taken = new Map<LedgerEntry, { readonly original: unknown; readonly replacement: Renderer }>()
 
+  /** Report the first action-render fault of this mount once, never per row. */
+  let faultReported = false
+  const reportFault = (error: unknown): void => {
+    if (faultReported) return
+    faultReported = true
+    rewindLog.warn('action', 'rewind action render failed; the official actions row was kept', error)
+  }
+
   const takeOver = (entry: LedgerEntry): boolean => {
     if (taken.has(entry)) return false
     const official = rendererOf(entry.component)
     if (official === undefined) return false
-    const replacement = rowWithAction(official, render)
+    const replacement = rowWithAction(official, render, reportFault)
     taken.set(entry, { original: entry.component, replacement })
     entry.component = replacement
     return true
@@ -199,7 +199,7 @@ export function installRowAction({ slots, render }: RowActionMount): () => void 
     let changed = false
     for (const entry of readEntries(CHAT_NODE_SLOT)) {
       const key = entry.options.key
-      if (key === undefined || !ROW_KEYS.has(key)) continue
+      if (key !== ROW_KEY) continue
       // Decorate only the shipped row: a shadow resolves its delegate by
       // excluding its own identity, so replacing that identity would recurse.
       if ((entry.options.priority ?? SHIPPED_ROW_PRIORITY) !== SHIPPED_ROW_PRIORITY) continue

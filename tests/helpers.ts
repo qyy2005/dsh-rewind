@@ -8,7 +8,18 @@
  */
 import { ToolCallId, createAssistantMessage, createToolResultMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { AssistantMessage, UserMessage } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, type SessionSeq } from '@deepseek-ai/dsh-session'
+import {
+  checkSessionLog,
+  SessionId,
+  type Session,
+  type SessionEvent,
+  type SessionHeader,
+  type SessionLogOffset,
+  type SessionMessageProjection,
+  type SessionSeq,
+} from '@deepseek-ai/dsh-session'
+import SessionStore, { Session as DetachedSession } from '@deepseek-ai/dsh-session-store'
+import { ArraySessionData, SessionDataService } from '@deepseek-ai/dsh-session-data'
 import { createVolatile } from '@deepseek-ai/cosmokit'
 import {
   CompactionId,
@@ -23,21 +34,50 @@ import { Context } from '@deepseek-ai/cordis'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import { TokenMeter } from '@deepseek-ai/dsh-token-meter'
 
-/**
- * Build a token meter whose context has the session-projections service
- * registered. DSH 0.1.2 (0.1.2-rc.1) made TokenMeter a cordis service that
- * requires `ctx.sessionProjections`; registering the projection registry on a
- * fresh context satisfies that, so the probe can `measure()` a session the way
- * a real harness consumer would.
- */
-export function newMeter(): TokenMeter {
+/** Minimal `sessionData` service for the detached fixtures; create/open are unused. */
+class DetachedDataService extends SessionDataService {
+  protected createData(): Promise<never> { throw new Error('not used') }
+  open(): Promise<never> { throw new Error('not used') }
+}
+
+/** A context with the `sessionData` service the detached fixtures bind. */
+export function newDataContext(): Context {
   const ctx = new Context()
+  new DetachedDataService(ctx)
+  return ctx
+}
+
+const fixturesContext = newDataContext()
+new SessionStore(fixturesContext)
+// The Store registers its kernel states on sessionData through an injected effect.
+await new Promise(resolve => { setTimeout(resolve, 0) })
+
+/** Build a token meter with the session-data and session-projections services registered. */
+export function newMeter(): TokenMeter {
+  const ctx = newDataContext()
   new SessionProjectionRegistry(ctx)
   return new TokenMeter(ctx)
 }
 
 export function textMessage(text: string): UserMessage {
   return createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })
+}
+
+/**
+ * Build a detached Session over a seed log. Replaces the removed
+ * `Session.create`: validate the log, wrap it in array data, construct.
+ * @param service - the `sessionData` service the data binds; defaults to the shared fixture context.
+ */
+export function newSession(
+  id: SessionId,
+  seed?: readonly SessionEvent[],
+  header?: SessionHeader,
+  inheritedEventCount?: SessionLogOffset,
+  projections?: readonly SessionMessageProjection[],
+  service: SessionDataService = fixturesContext.sessionData,
+): Session {
+  const data = new ArraySessionData(checkSessionLog(id, header, seed, inheritedEventCount, 'snapshot'), service)
+  return DetachedSession.fromData(data, { mode: 'create', projections })
 }
 
 export function assistantMessage(text: string): AssistantMessage {
@@ -62,6 +102,7 @@ export function rewindMarker(): UserMessage {
 export function testConfig(overrides: {
   readonly snapshotDir?: string
   readonly dshHome?: string
+  readonly maxFileBytes?: number
   readonly fileCheckpointingEnabled?: boolean
   readonly autoCleanupEnabled?: boolean
   readonly autoCleanupMaxAgeDays?: number
@@ -69,6 +110,7 @@ export function testConfig(overrides: {
   return {
     snapshotDir: overrides.snapshotDir,
     dshHome: overrides.dshHome,
+    maxFileBytes: overrides.maxFileBytes,
     fileCheckpointingEnabled: createVolatile(overrides.fileCheckpointingEnabled ?? true),
     autoCleanupEnabled: createVolatile(overrides.autoCleanupEnabled ?? false),
     autoCleanupMaxAgeDays: createVolatile(overrides.autoCleanupMaxAgeDays ?? 30),
@@ -122,20 +164,20 @@ export function appendToolTurn(session: Session, turn: number, callId: ToolCallI
 
 /** A session shaped exactly like a real harness session: two completed turns. */
 export function buildTurnedSession(): Session {
-  const session = Session.create(SessionId('compat-session'))
+  const session = newSession(SessionId('compat-session'))
   appendTurn(session, 1)
   appendTurn(session, 2)
   return session
 }
 
 /**
- * Apply a rewind exactly like `executeRewind` does on the v0.1.3/v2 line: plan
- * against the live surface, then append the single empty `user/message`
- * replace marker (no ghost step frame).
+ * Apply a rewind the way the engine commit does: plan against the live surface,
+ * then append the single empty `user/message` replace marker (no ghost step
+ * frame).
  * @returns the marker's log seq.
  */
 export function applyRewind(session: Session, targetSeq: number): number {
-  const plan = planRewind(session.snapshotEvents(), session.surface.nodes, { kind: 'seq', seq: targetSeq })
+  const plan = planRewind(session.snapshotEvents(), session.surface.nodes, targetSeq)
   const event = session.append('user/message', rewindMarker(), {
     surfaceOp: { op: 'replace', startSeq: plan.surfaceStart as SessionSeq, endSeq: plan.surfaceEnd as SessionSeq },
     sourceEventSeqs: [...plan.shadowedSeqs] as SessionSeq[],

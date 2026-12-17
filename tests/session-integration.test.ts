@@ -2,7 +2,7 @@
  * Integration tests against a real dsh-session: build a session log, plan a
  * rewind (withdraw semantics: the target AND everything after it), append the
  * empty `user/message` marker with a surface replace, and verify the surface
- * and the derived model messages — the exact mechanism `executeRewind` uses.
+ * and the derived model messages — the exact mechanism the engine commit uses.
  *
  * The marker is a `user/message` (v2 reserves surface `replace` to a node
  * that cites the shadowed seqs via `sourceEventSeqs`; `assistant/message` can
@@ -13,8 +13,9 @@
 import { describe, expect, it } from 'vitest'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { AssistantMessage, UserMessage } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, type SessionEvent, type SessionSeq } from '@deepseek-ai/dsh-session'
+import { SessionId, type Session, type SessionEvent, type SessionSeq } from '@deepseek-ai/dsh-session'
 import { planRewind, REWIND_MARKER_SOURCE } from '../src/rewind.ts'
+import { newSession } from './helpers.ts'
 
 function textMessage(text: string): UserMessage {
   return createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })
@@ -34,7 +35,7 @@ function rewindMarker(): UserMessage {
 
 /**
  * Append the rewind marker (a single empty `user/message` surface replace) —
- * the exact shape the host's `executeRewind` appends on the v0.1.3/v2 line:
+ * the exact shape the engine commit appends:
  * no ghost `step/start`…`step/end` frame, because the token-meter's step
  * machine ignores `user/message` and the session invariant imposes no
  * open-turn requirement on it.
@@ -49,7 +50,7 @@ function applyRewind(session: Session, plan: ReturnType<typeof planRewind>): num
 
 /** A session with two user/assistant pairs but no turn brackets. */
 function buildSession(): Session {
-  const session = Session.create(SessionId('rewind-integration'))
+  const session = newSession(SessionId('rewind-integration'))
   session.append('user/message', textMessage('first question'), { surfaceOp: 'append' })
   session.append('assistant/message', { turn: 0, step: 0, message: assistantMessage('first answer'), stream: [] }, { surfaceOp: 'append' })
   session.append('user/message', textMessage('second question'), { surfaceOp: 'append' })
@@ -91,7 +92,7 @@ function assertTurnTailOrdering(events: readonly SessionEvent[]): void {
 
 /** A session shaped like a real harness session: two bracketed turns. */
 function buildTurnedSession(): Session {
-  const session = Session.create(SessionId('rewind-turned'))
+  const session = newSession(SessionId('rewind-turned'))
   session.append('turn/start', { turn: 1 })
   session.append('user/message', textMessage('first question'), { surfaceOp: 'append' })
   session.append('assistant/message', { turn: 1, step: 0, message: assistantMessage('first answer'), stream: [] }, { surfaceOp: 'append' })
@@ -108,7 +109,7 @@ describe('in-place rewind over a real session', () => {
     const session = buildSession()
     expect([...session.surface.nodes]).toEqual([0, 1, 2, 3])
 
-    const plan = planRewind(session.snapshotEvents(), session.surface.nodes, { kind: 'index', index: 1 })
+    const plan = planRewind(session.snapshotEvents(), session.surface.nodes, 2)
     expect(plan.targetSeq).toBe(2)
     expect(plan.shadowedSeqs).toEqual([2, 3])
 
@@ -135,7 +136,7 @@ describe('in-place rewind over a real session', () => {
 
   it('regression: a rewind followed by the harness next turn never violates turn-tail ordering', () => {
     const session = buildTurnedSession()
-    const plan = planRewind(session.snapshotEvents(), session.surface.nodes, { kind: 'seq', seq: 1 })
+    const plan = planRewind(session.snapshotEvents(), session.surface.nodes, 1)
     const markerSeq = applyRewind(session, plan)
     const marker = session.snapshotEvents().find(event => event.seq === markerSeq)!
     expect(marker.type).toBe('user/message')
@@ -163,11 +164,11 @@ describe('in-place rewind over a real session', () => {
 
   it('keeps rewinding after a rewind (rewind can itself be rewound)', () => {
     const session = buildSession()
-    const first = planRewind(session.snapshotEvents(), session.surface.nodes, { kind: 'index', index: 1 })
+    const first = planRewind(session.snapshotEvents(), session.surface.nodes, 2)
     applyRewind(session, first)
     expect([...session.surface.nodes]).toEqual([0, 1, 4])
 
-    const second = planRewind(session.snapshotEvents(), session.surface.nodes, { kind: 'index', index: 1 })
+    const second = planRewind(session.snapshotEvents(), session.surface.nodes, 0)
     expect(second.targetSeq).toBe(0)
     expect(second.shadowedSeqs).toEqual([0, 1, 4])
     const markerSeq = applyRewind(session, second)
@@ -178,12 +179,12 @@ describe('in-place rewind over a real session', () => {
   })
 
   it('withdraws the latest message end to end, then re-sends', () => {
-    const open = Session.create(SessionId('rewind-open'))
+    const open = newSession(SessionId('rewind-open'))
     open.append('user/message', textMessage('first question'), { surfaceOp: 'append' })
     open.append('user/message', textMessage('oops, sent by mistake'), { surfaceOp: 'append' })
     expect([...open.surface.nodes]).toEqual([0, 1])
 
-    const withdraw = planRewind(open.snapshotEvents(), open.surface.nodes, { kind: 'seq', seq: 1 })
+    const withdraw = planRewind(open.snapshotEvents(), open.surface.nodes, 1)
     expect(withdraw.shadowedSeqs).toEqual([1])
     applyRewind(open, withdraw)
     expect([...open.surface.nodes]).toEqual([0, 2])
@@ -198,7 +199,7 @@ describe('in-place rewind over a real session', () => {
 
   it('survives a rewind followed by new user traffic', () => {
     const session = buildSession()
-    const plan = planRewind(session.snapshotEvents(), session.surface.nodes, { kind: 'seq', seq: 0 })
+    const plan = planRewind(session.snapshotEvents(), session.surface.nodes, 0)
     const markerSeq = applyRewind(session, plan)
     session.append('user/message', textMessage('follow-up question'), { surfaceOp: 'append' })
     const messages = session.deriveMessages()

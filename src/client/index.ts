@@ -1,25 +1,19 @@
 /**
- * dsh-rewind client half: the `/rewind` command decoration, the locale
- * registration, the mode popover it opens, the visibility layer, and the
- * per-message rewind action.
+ * dsh-rewind client half: the `/rewind` and `/undo` client commands, the
+ * command-face takeover service, the mode popover, the visibility layer and
+ * the per-message rewind action.
  *
- * A durable message's action lives in the Chat row's own actions row: `mount.tsx`
- * takes over the official user/steering renderer identity and injects one more
- * child into that row. Unclaimed (pending) steering input has no such seat, so
- * `pending-mount.tsx` attaches the retract action through the only DOM path the
- * plugin keeps. The
- * command decoration (`ctx.commandUi.decorate`) makes a bare `/rewind` (or its
- * alias `/undo`) open the harness's own popupSelect instead of executing; the
- * parameterized `@<seq>` form stays the execution channel, while the popover's
- * impact and candidate reads go over the host's exact `/api` routes. The
- * executed rewind and its composer refill live in `rewind-flow.ts`.
+ * The action lives in the Chat row's official actions row (`mount.tsx`);
+ * unclaimed steering uses `pending-mount.tsx`. The commands and the action
+ * drive the v1 contract (preview → commit); `rewind-flow.ts` executes the
+ * rewind and the composer refill.
  *
  * @module dsh-rewind/client
  */
 
 import type { ISessions, SessionFace } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { CommandDecoration, CommandUiContract } from '@deepseek-ai/dsh-client-ui-commands/client'
+import type { CommandContribution, CommandUiContract, PopupSelectSpec } from '@deepseek-ai/dsh-client-ui-commands/client'
 // Type-only: the React element the slot component returns (the settings card).
 import type { ReactNode } from 'react'
 // Type-only: the per-entry configuration form (`ctx.configForms`) the settings
@@ -31,20 +25,27 @@ import type {} from '@deepseek-ai/dsh-client-locale/client'
 // removed `SessionListState.current`, so main-view ownership is read from the
 // label the ui-session plugin contributes to `SessionReferenceSourceMap`).
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
+import { isMobileDevice } from '@deepseek-ai/dsh-client-ui-primitives'
 import {
-  rewindCandidatesOfChat,
   rewindOptionsFromCandidates,
-  type CandidateChat,
   type RewindCandidate,
 } from './candidates.ts'
-import { closePopover, openEditPopover, openPopover, registerPreviewCall, registerComposerFocuser } from './popover.ts'
+import { closePopover, openEditPopover, openPopover } from './popover.ts'
 import { installChatViewVisibility } from './visibility.ts'
-import { installRowAction, type RowAction, type SlotLedger } from './mount.tsx'
-import { rewindActionRenderer } from './action.tsx'
+import { installRowAction, type SlotLedger } from './mount.tsx'
+import { editSlotEntry, rewindActionRenderer, rewindSlotEntry, type EditTargetInfo } from './action.tsx'
 import { createPendingBridge } from './pending-mount.tsx'
-import { isRewindInertSession, runEditAndResend, runRewindAndFill, writeComposer } from './rewind-flow.ts'
-import { chatSnapshotOf, messageTextAt, resolveChatWatch, type ChatOf, type ChatWatch, type MessageImageRef } from './hidden.ts'
-import { candidatesOverApi, previewOverApi } from './host-api.ts'
+import { composerSurface, isRewindInertSession, runEditAndResend, runRewindAndFill, writeComposer } from './rewind-flow.ts'
+import type { MessageImageRef } from './hidden.ts'
+import { createCommandFace } from './command-takeover.ts'
+import { CommandConflicts } from './command-conflicts.ts'
+import { REWIND, REWIND_COMMANDS, type RewindCommand } from './command-names.ts'
+import { candidatesOverApi, previewOverApi, type RewindTarget } from './host-api.ts'
+import { contractErrorKey } from './errors.ts'
+import { createButtonFace } from './button-face.ts'
+import { createTakeoverStore, type UiOwner } from './claim.ts'
+import type { RewindFace } from './face.ts'
+import { RewindIcon } from './icon.tsx'
 import { rewindLog } from './log.ts'
 import { BUILD_HASH, PLUGIN_PACKAGE, PLUGIN_VERSION } from './build-info.ts'
 import { CLIENT_DICTS } from './locales.ts'
@@ -58,36 +59,33 @@ import {
 } from './settings-card.tsx'
 
 export const name = 'dsh-rewind'
-// NOTE: deliberately NOT injecting the `uiConversation` service
-// here as a required dependency. The service is resolved lazily per read
-// instead (see `uiConversation` in apply), the optional `ctx.get` pattern the
-// harness's own consumer plugins use.
-//
+export type { CommandTakeoverPermission, RewindCommandFace, RewindCommands } from './command-takeover.ts'
+export type { ButtonTakeoverPermission, RewindButtons, RewindOpenInput } from './button-face.ts'
+export type { RewindFace } from './face.ts'
+
+declare module '@deepseek-ai/dsh-api-session-controller/client' {
+  interface SessionReferenceSourceMap {
+    /** One Host command catalog read for the session. */
+    dshRewindCommands: unknown
+  }
+}
+
 // `configForms` IS a module-level inject: the rewind surface itself never needs
 // it, but the configuration card is addressed through it, and the web profile
 // always composes `ui-settings` (the same dependency the official settings
 // pages declare).
-export const inject = ['slots', 'sessions', 'locale', 'commandUi', 'configForms']
+export const inject = ['slots', 'sessions', 'locale', 'commandUi', 'configForms', 'remote', 'remote.commands']
 
-const NS = 'rewind'
+const NS = 'dsh-rewind'
 
 /** The harness-declared session slot the pending layer mounts through (renders portals only). */
 const HEADER_ACTIONS_SLOT = 'conversation.session.header.actions'
 
+/** The official per-message action seat on durable user rows. */
+const USER_ACTIONS_SLOT = 'conversation.chat.user-actions'
+
 /** The complete durable image reference the session face's image read verifies. */
 type DurableImageRef = Parameters<SessionFace['readAttachment']>[0]
-
-/**
- * Structural face of the `uiConversation` service: per-session
- * conversation bindings exposing named view targets (the "chat" view carries
- * the chat snapshot). Typed locally so the plugin never imports the
- * conversation UI package's types and survives harness version drift.
- */
-interface UiConversationLike {
-  binding(source: string | { readonly sessionId: string }): {
-    target(name: string): { getSnapshot(): unknown; subscribe?(cb: () => void): () => void } | undefined
-  }
-}
 
 /**
  * Structural face of the `conversation.input` session-input resolver
@@ -97,14 +95,8 @@ interface UiConversationLike {
  * package and survives harness version drift.
  */
 interface SessionInputResolverLike {
-  for(actx: unknown): { setDraft(text: string): void; focus(): void; submit(mode?: unknown, source?: 'click' | 'enter'): void }
+  for(actx: unknown): { setDraft(text: string): void; focus(): void; submit(): void }
 }
-
-/**
- * The composer's text surface: the Lexical `contenteditable` div
- * `[data-composer-input]`. The `/rewind` text-flow anchor points at it.
- */
-const COMPOSER_EDITABLE_SELECTOR = '[data-composer-input]'
 
 /**
  * The client plugin root context read by `apply(ctx)`. Local structural face:
@@ -121,10 +113,25 @@ export interface ClientContext {
   }
   sessions: ISessions
   get(name: string): unknown
+  /** Client-root event subscription (the reset that invalidates the catalog). */
+  on(event: string, listener: () => void): () => void
   slots: unknown
   commandUi: unknown
+  /** Register this bundle's public command-face service (`ctx.dshRewind`). */
+  provide(name: string, value?: unknown): unknown
   /** Per-entry configuration forms (this bundle's own entry included). */
   configForms: { get<T>(entryId: string): ConfigForm<T> }
+}
+
+/** Client Remote face: one Session's Host catalog plus its invalidation events. */
+interface RemoteFace {
+  commands: {
+    list(sessionId: string): Promise<
+      | { ok: true; value: readonly { name: string }[] }
+      | { ok: false; error: unknown }
+    >
+  }
+  $on(event: string, listener: (payload?: unknown) => void): () => void
 }
 
 /**
@@ -156,8 +163,8 @@ interface SlotsLike {
 }
 
 /**
- * Client plugin body: command decoration + parameterized guard + locale +
- * visibility + the settings card.
+ * Client plugin body: the client commands, the command-face takeover service,
+ * locale, visibility and the settings card.
  * @param ctx - client root context carrying `slots`, `sessions`, `locale` and `commandUi`.
  */
 export function apply(ctx: ClientContext): void {
@@ -171,11 +178,35 @@ export function apply(ctx: ClientContext): void {
     yield ctx.locale.register(NS, CLIENT_DICTS)
     const t = ctx.locale.bind(NS)
 
-    registerPreviewCall(previewOverApi)
+    // The entry configuration also carries the live checkpointing policy and
+    // `uiOwner`; both are read-only here.
+    interface SettingsRead extends SettingsPolicy {
+      readonly uiOwner?: 'auto' | 'self'
+    }
+    const settingsScope = (() => {
+      try {
+        return ctx.configForms.get<SettingsRead>(SETTINGS_ENTRY_ID)
+      } catch {
+        return undefined
+      }
+    })()
+    const checkpointingEnabled = (): boolean =>
+      settingsScope?.getSnapshot().value?.fileCheckpointingEnabled !== false
+    /** The live owner policy both takeover faces read (never cached). */
+    const readOwner = (): UiOwner =>
+      settingsScope?.getSnapshot().value?.uiOwner === 'self' ? 'self' : 'auto'
+    // Third-party action-interface takeover.
+    const takeover = createTakeoverStore({
+      readOwner,
+      subscribeOwner: listener => settingsScope?.subscribe(listener) ?? (() => {}),
+      ...(typeof document === 'undefined' ? {} : { document }),
+    })
+    const stopTakeoverWatch = takeover.subscribe(() => {
+      if (takeover.getSnapshot().claimed) closePopover()
+    })
 
     const style = document.createElement('style')
-    // The loader row id (the harness matches its owned-style fallback by
-    // `data-plugin === entryId`, and the entry id is the package name).
+    // Keep the package identity for diagnostics; the plugin owns removal.
     style.dataset.plugin = PLUGIN_PACKAGE
     style.textContent = STYLE
     document.head.appendChild(style)
@@ -199,42 +230,18 @@ export function apply(ctx: ClientContext): void {
      */
     const isMainViewSession = (sessionId: string): boolean =>
       (ctx.sessions.list.getSnapshot().byId[sessionId as SessionId]?.retainedBy.mainView ?? 0) > 0
+    /** Whether the session is a side conversation, which this surface leaves alone. */
+    const isSideSession = (sessionId: string): boolean =>
+      ctx.sessions.list.getSnapshot().byId[sessionId as SessionId]?.origin === 'side'
     /** Locale switches re-render the pending layer's portaled labels. */
     const subscribeLocale = (cb: () => void): (() => void) => ctx.locale.subscribe(cb)
 
-    /**
-     * The chat channel: the `uiConversation` service (contributed by
-     * dsh-client-ui-conversation; dsh-client-ui-chat registers its named
-     * "chat" view through the uiSession slot hook). Resolved lazily through
-     * `ctx.get` — the harness's own consumer pattern — so the read is undefined
-     * before the service registers. Re-read on every call: services restart
-     * under the live-reload profile patcher.
-     */
-    const uiConversation = (): UiConversationLike | undefined =>
-      (ctx as { get(name: string): unknown }).get('uiConversation') as UiConversationLike | undefined
-
-    /** The named chat view in the `uiConversation` registry. */
-    const CHAT_VIEW = 'chat'
-    /**
-     * The live chat snapshot of a session, or undefined when unavailable. Served
-     * by the `uiConversation` "chat" view (see `chatSnapshotOf`).
-     * `uiConversation.binding` throws for a session it does not know (a
-     * teardown window) — degrade to "no chat" instead of failing the caller.
-     */
-    const chatOf: ChatOf = (session) => {
-      if (session === undefined) return undefined
-      try {
-        const view = uiConversation()?.binding(session.sessionId).target(CHAT_VIEW)
-        return chatSnapshotOf(view)
-      } catch {
-        return undefined
-      }
-    }
+    /** Phones and tablets require an explicit tap for text input. */
+    const mobile = isMobileDevice()
 
     /**
-     * The session's composer facade (draft write + focus + submit), resolved
-     * lazily through `ctx.get`; `scope` is reached via `sessions.scope`. Never
-     * throws.
+     * The session's composer facade (draft write + focus), resolved lazily
+     * through `ctx.get`; `scope` is reached via `sessions.scope`. Never throws.
      */
     const composerFacade = (sessionId: string): { setDraft(text: string): void; focus(): void; submit(): void } | undefined => {
       const conversation = (ctx as { get(name: string): unknown }).get('conversation') as { input?: SessionInputResolverLike } | undefined
@@ -243,8 +250,27 @@ export function apply(ctx: ClientContext): void {
       if (input === undefined || scope === undefined) return undefined
       return {
         setDraft: (draft: string) => { input.for(scope).setDraft(draft) },
-        focus: () => { input.for(scope).focus() },
+        focus: () => {
+          // Mobile: let the user's tap focus and reveal the composer.
+          if (!mobile) input.for(scope).focus()
+        },
         submit: () => { input.for(scope).submit() },
+      }
+    }
+
+    /** The composer's adjudicated submit (the same facade's `submit`). */
+    const submitComposer = (sessionId: string): boolean => {
+      const facade = composerFacade(sessionId)
+      if (facade === undefined) {
+        rewindLog.warn('edit', 'composer submit unavailable (conversation services not ready)')
+        return false
+      }
+      try {
+        facade.submit()
+        return true
+      } catch (error) {
+        rewindLog.warn('edit', 'composer submit threw', error)
+        return false
       }
     }
 
@@ -329,11 +355,11 @@ export function apply(ctx: ClientContext): void {
 
     /**
      * The edit dialog's image intake: files pasted into or dropped on the
-     * dialog enter the composer's draft through the same `createDrafts` +
-     * `addAttachments` path a dragged-in image takes, so the host owns the
-     * upload and the edit send never reaches into an attachment store itself.
-     * A refusal (the composer is busy) releases the drafts and reports false,
-     * and the dialog keeps the images on screen for a retry.
+     * dialog (and the original images it kept) enter the composer's draft
+     * through the same `createDrafts` + `addAttachments` path a dragged-in
+     * image takes, so the host owns the upload. A refusal (the composer is
+     * busy) releases the drafts and reports false, and the dialog keeps the
+     * images on screen for a retry.
      */
     const attachImages = async (sessionId: string, files: readonly File[]): Promise<boolean> => {
       if (files.length === 0) return true
@@ -371,7 +397,7 @@ export function apply(ctx: ClientContext): void {
      */
     const setComposerText = (sessionId: string, text: string): boolean => {
       try {
-        return writeComposer(text, composerFacade(sessionId))
+        return writeComposer(text, composerFacade(sessionId), sessionId)
       } catch (error) {
         rewindLog.warn('refill', 'composer write threw', error)
         return false
@@ -379,52 +405,16 @@ export function apply(ctx: ClientContext): void {
     }
 
     /**
-     * The composer send channel: the same `SessionInput` facade's `submit`, i.e.
-     * the harness's own adjudicated send (queue vs steering decided by its input
-     * machine, never by this plugin). Returns false when the facade is
-     * unreachable, so the caller can keep the edited text on screen.
+     * The plugin's own popovers hold the keyboard while they are open; hand it
+     * back on close, the same channel the harness uses for its own dismissals.
      */
-    const submitComposer = (sessionId: string): boolean => {
-      const facade = composerFacade(sessionId)
-      if (facade === undefined) {
-        rewindLog.warn('refill', 'composer submit unavailable (conversation services not ready)')
-        return false
-      }
-      try {
-        facade.submit()
-        return true
-      } catch (error) {
-        rewindLog.warn('refill', 'composer submit threw', error)
-        return false
-      }
-    }
-
-    // The plugin's own popovers hold the keyboard while they are open; hand it
-    // back on close, the same channel the harness uses for its own dismissals.
-    registerComposerFocuser(sessionId => {
+    const focusComposer = (sessionId: string): void => {
       try {
         composerFacade(sessionId)?.focus()
       } catch (error) {
         rewindLog.warn('refill', 'composer focus threw', error)
       }
-    })
-
-    /**
-     * Subscribe to one session's live chat-update signal (the wait signal for
-     * `waitForCommand`): the `uiConversation` "chat" view's
-     * `subscribe` (see `resolveChatWatch`). Never throws.
-     */
-    const watchChat: ChatWatch = (sessionId, cb) => resolveChatWatch(
-      id => {
-        try {
-          return uiConversation()?.binding(id).target(CHAT_VIEW)
-        } catch {
-          return undefined
-        }
-      },
-      sessionId,
-      cb,
-    )
+    }
 
     const slots = ctx.slots as unknown as SlotsLike
 
@@ -455,168 +445,277 @@ export function apply(ctx: ClientContext): void {
       rewindLog.error('settings', 'settings card register failed', error)
     }
 
-    // ---- /rewind command decoration (the standard text-driven flow) ----
-    // A bare `/rewind` — picked from the slash-menu completion, or typed in
-    // full and Entered — opens the harness's own popupSelect shell instead of
-    // executing the command: the harness-native "bare invocation opens a
-    // picker" mechanism (CommandDecoration, see the ui-commands contract).
-    // The plugin never re-implements a menu; picking a candidate continues
-    // through the mode popover below.
+    // ---- /rewind and /undo client commands ----
+    // A bare invocation opens the harness popupSelect; a third-party UI can
+    // take the face over through `ctx.dshRewind` (see command-takeover.ts).
     const commandUi = ctx.get('commandUi') as CommandUiContract
 
-
-    /** True when the surface has at least one reachable rewind target. */
-    const hasCandidates = (sessionId: string | undefined): boolean => {
-      const face = sessionId === undefined ? undefined : sessionOf(sessionId)
-      // A direct-subagent (child) session is rewind-inert (see
-      // `isRewindInertSession`): the Host refuses every generic Session RPC for
-      // a subagent-owned identity, so this picker could only list targets that
-      // can never execute. The Harness's own slash-command directory already
-      // returns nothing there; this keeps the decoration from becoming a second
-      // dead surface should that policy change.
-      if (face === undefined || isRewindInertSession(face.getSnapshot())) return false
-      const chat = chatOf(face)
-      return chat !== undefined && rewindCandidatesOfChat(chat as unknown as CandidateChat).length > 0
+    /**
+     * Whether a session may be rewound: bound, not a direct subagent, and not a
+     * side conversation. The command stays available with no candidates so its
+     * picker can open empty.
+     */
+    const canRewindIn = (sessionId: string): boolean => {
+      const face = sessionOf(sessionId)
+      return face !== undefined && !isRewindInertSession(face.getSnapshot()) && !isSideSession(sessionId)
     }
 
-    /**
-     * Fetch the FULL candidate list over the host query route, covering the host
-     * surface rather than the loaded window. Undefined when the query fails.
-     */
-    const fetchHostCandidates = async (face: SessionFace): Promise<readonly RewindCandidate[] | undefined> =>
-      candidatesOverApi(face.sessionId)
+    // A Host command owns its name. Read the Session's Host catalog at open /
+    // preset switch and keep the same-name contribution out of the menu while
+    // that name is owned. The snapshot starts optimistic and is only replaced
+    // by a completed read.
+    const remote = ctx.get('remote') as RemoteFace | undefined
+    const readHostCommands = async (sessionId: string): Promise<readonly string[] | undefined> => {
+      if (remote === undefined) return undefined
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        try {
+          return await ctx.sessions.using(sessionId as SessionId, { source: 'dshRewindCommands' }, async () => {
+            const result = await remote.commands.list(sessionId)
+            if (!result.ok) throw new Error(`command.list failed: ${String(result.error)}`)
+            return result.value.map(command => command.name)
+          })
+        } catch (error) {
+          if (attempt === 3) {
+            rewindLog.warn('conflicts', 'host command catalog unavailable', {
+              sessionId,
+              error: error instanceof Error ? error.message : String(error),
+            })
+            return undefined
+          }
+          await new Promise(resolve => { setTimeout(resolve, 250 * attempt) })
+        }
+      }
+      return undefined
+    }
+    const conflicts = new CommandConflicts(readHostCommands)
+    let current: string | undefined
+    const syncSession = (): void => {
+      const { ids, byId } = ctx.sessions.list.getSnapshot()
+      const sessionId = ids.find(id => (byId[id]?.retainedBy.mainView ?? 0) > 0)
+      if (sessionId === undefined || sessionId === current) return
+      current = sessionId
+      void conflicts.check(sessionId)
+    }
+    yield ctx.sessions.list.subscribe(syncSession)
+    syncSession()
+    yield ctx.on('connection/reset', () => { if (current !== undefined) void conflicts.check(current) })
+    if (remote !== undefined) {
+      yield remote.$on('agent-preset/selected', (sessionId) => {
+        if (current !== undefined && String(sessionId) === current) void conflicts.check(current)
+      })
+    }
 
-    // Cache the last-fetched candidate list per session: `options` fills it,
-    // `onSelect` reads it to resolve the picked seq's time/preview without a
-    // second host round-trip.
-    const hostCandidatesCache = new Map<string, readonly RewindCandidate[]>()
+    /** Internal host candidate read for the picker. */
+    const hostCandidates = new Map<string, readonly RewindCandidate[]>()
+    const fetchHostCandidates = async (face: SessionFace): Promise<readonly RewindCandidate[]> => {
+      const cached = hostCandidates.get(face.sessionId)
+      const next = await candidatesOverApi(face.sessionId)
+      if (next === undefined) return cached ?? []
+      hostCandidates.set(face.sessionId, next)
+      return next
+    }
 
     /** The composer card the mode popover anchors to. */
-    const composerAnchor = (): HTMLElement => {
-      const surface = composerSurface()
+    const composerAnchor = (sessionId: string): HTMLElement => {
+      const surface = composerSurface(sessionId)
       const card = surface?.closest<HTMLElement>('[data-composer-card]')
       return card ?? surface ?? document.body
     }
 
-    // The decoration shared by `/rewind` and its alias `/undo`.
-    const rewindPopupSpec: Omit<CommandDecoration, 'name'> = {
-      // The picker exists exactly while the surface has a reachable user
-      // message: a fresh session (no candidates) falls through to the host
-      // command, which fails with "no user messages" — matching the harness's
-      // own decoration convention (see ui-permission-presets).
-      available: session => hasCandidates(session.sessionId),
-      ui: {
-        kind: 'popupSelect',
-        options: async session => {
-          const face = sessionOf(session.sessionId)
-          if (face === undefined) return []
-          const candidates = await fetchHostCandidates(face)
-          if (candidates !== undefined) hostCandidatesCache.set(session.sessionId, candidates)
-          return candidates === undefined ? [] : rewindOptionsFromCandidates(candidates, t)
-        },
-        onSelect: (option, session) => {
-          const face = sessionOf(session.sessionId)
-          if (face === undefined) return
-          const candidate = hostCandidatesCache.get(session.sessionId)?.find(
-            candidate => candidate.seq === Number(option.id),
-          )
-          if (candidate === undefined) return
-          openPopover({
-            session: face,
-            seq: candidate.seq,
-            time: candidate.time,
-            preview: candidate.preview,
-            anchor: composerAnchor(),
-            t,
-            onRewind: mode => { void runRewindAndFill(face, candidate.seq, mode, isMainViewSession, chatOf, watchChat, setComposerText, restoreImages) },
-          })
-        },
+    // The popup shared by `/rewind` and its alias `/undo`.
+    const rewindPopupSpec: PopupSelectSpec = {
+      kind: 'popupSelect',
+      options: async session => {
+        const face = sessionOf(session.sessionId)
+        return face === undefined ? [] : rewindOptionsFromCandidates(await fetchHostCandidates(face), t)
+      },
+      onSelect: (option, session) => {
+        const face = sessionOf(session.sessionId)
+        if (face === undefined) return
+        const candidate = hostCandidates.get(face.sessionId)?.find(candidate => candidate.seq === Number(option.id))
+        if (candidate === undefined) return
+        openPopover({
+          session: face,
+          target: candidate.seq,
+          preview: candidate.preview,
+          anchor: composerAnchor(face.sessionId),
+          t,
+          checkpointingEnabled: checkpointingEnabled(),
+          previewCall: previewOverApi,
+          focusComposer,
+          onRewind: mode => { void runRewindAndFill(face, candidate.seq, mode, isMainViewSession, setComposerText, restoreImages, code => t(contractErrorKey(code))) },
+        })
       },
     }
-    for (const name of ['rewind', 'undo'] as const) {
-      yield commandUi.decorate({ name, ...rewindPopupSpec })
-    }
+
+    /** One client command per name; both share the picker. */
+    const commandContribution = (name: RewindCommand): CommandContribution => ({
+      name,
+      label: () => t(name === REWIND ? 'command.rewindLabel' : 'command.undoLabel'),
+      description: () => t(name === REWIND ? 'command.description' : 'command.undoDescription'),
+      icon: RewindIcon,
+      available: session => canRewindIn(session.sessionId) && conflicts.allows(name),
+      ui: rewindPopupSpec,
+    })
+
+    const commandFace = createCommandFace({
+      contributions: REWIND_COMMANDS.map(name => commandContribution(name)),
+      register: contribution => commandUi.register(contribution),
+      dismiss: name => { commandUi.dismiss(name) },
+      readOwner,
+    })
+    ctx.effect(() => () => commandFace.dispose(), 'dsh-rewind command face')
 
     // ---- per-message rewind action (a child of the official actions row) ----
-    /** A direct-subagent session refuses every generic Session RPC: no action there. */
-    const canRewindIn = (sessionId: string): boolean => {
+    /**
+     * Open the mode popover for one row, anchored at its action button.
+     * @param sessionId - the session rendering the target row.
+     * @param target - the target message: its log seq, or its durable message id.
+     * @param preview - the target's text when the caller knows it (popover seed).
+     * @returns whether the panel opened; a missing session is the only refusal.
+     */
+    const openRewindFor = (
+      sessionId: string,
+      target: RewindTarget,
+      anchor: HTMLElement,
+      preview = '',
+      placement: 'above' | 'below' = 'below',
+    ): boolean => {
       const face = sessionOf(sessionId)
-      return face !== undefined && !isRewindInertSession(face.getSnapshot())
-    }
-
-    /** Open the mode popover for one row, anchored at its action button. */
-    const openRewindFor = (row: RowAction, anchor: HTMLElement): void => {
-      const face = sessionOf(row.sessionId)
       if (face === undefined) {
         rewindLog.warn('action', 'rewind action clicked with no session binding')
-        return
+        return false
       }
       openPopover({
         session: face,
-        seq: row.seq,
-        time: row.time,
-        preview: row.text,
-        anchor,
-        placement: 'below',
-        t,
-        onRewind: mode => { void runRewindAndFill(face, row.seq, mode, isMainViewSession, chatOf, watchChat, setComposerText, restoreImages) },
-      })
-    }
-
-    /** Open the edit-and-resend dialog for one durable user row. */
-    const openEditFor = (row: RowAction, anchor: HTMLElement): void => {
-      const face = sessionOf(row.sessionId)
-      if (face === undefined) {
-        rewindLog.warn('action', 'edit action clicked with no session binding')
-        return
-      }
-      // The actions row's Copy text is the fast path, but a row can be built
-      // without it (the slot composes `text` only for the shipped actions). Fall
-      // back to the same snapshot read the refill uses, so the dialog always
-      // opens on the message itself instead of an empty box.
-      let preview = row.text
-      if (preview.trim() === '') {
-        try {
-          preview = messageTextAt(chatOf(face), row.seq) ?? ''
-        } catch (error) {
-          rewindLog.warn('action', 'reading the message text for the edit dialog threw', error)
-        }
-      }
-      openEditPopover({
-        session: face,
-        seq: row.seq,
-        time: row.time,
+        target,
         preview,
         anchor,
+        placement,
+        t,
+        checkpointingEnabled: checkpointingEnabled(),
+        previewCall: previewOverApi,
+        focusComposer,
+        onRewind: mode => { void runRewindAndFill(face, target, mode, isMainViewSession, setComposerText, restoreImages, code => t(contractErrorKey(code))) },
+      })
+      return true
+    }
+
+    // ---- edit-and-resend dialog (fork addition) ----
+    /**
+     * Open the edit-and-resend dialog for one durable user message. The head
+     * seq the dialog opens on is captured (preview) and handed to the edit
+     * flow: a submit after new activity stops with `changed` and keeps the
+     * draft instead of withdrawing content the user never saw.
+     */
+    const openEditFor = (info: EditTargetInfo, anchor: HTMLElement): boolean => {
+      const face = sessionOf(info.target.sessionId)
+      if (face === undefined) {
+        rewindLog.warn('action', 'edit action clicked with no session binding')
+        return false
+      }
+      let baselineHead: number | undefined
+      void previewOverApi(info.target.sessionId, info.target.messageId).then((outcome) => {
+        if (baselineHead === undefined && outcome !== null && outcome.kind === 'success') baselineHead = outcome.value.headSeq
+      }).catch(() => {})
+      openEditPopover({
+        session: face,
+        target: info.target.messageId,
+        preview: info.text,
+        ...(info.time === undefined ? {} : { time: info.time }),
+        anchor,
         placement: 'below',
         t,
-        // The dialog keeps itself open until this resolves true: a failed send
-        // must not discard the text or the images the user is editing.
-        onEdit: (text, withFiles, images) => runEditAndResend(
+        previewCall: previewOverApi,
+        withdrawnMessages: info.withdrawnMessages,
+        focusComposer,
+        onEdit: submission => runEditAndResend(
           face,
-          row.seq,
-          text,
-          withFiles ? 'both' : 'chat',
-          images,
+          info.target.messageId,
+          submission.text,
+          submission.withFiles ? 'both' : 'conversation',
+          submission.images,
+          submission.fallbackRefs,
+          () => baselineHead,
+          (head) => { baselineHead = head },
           isMainViewSession,
           setComposerText,
           attachImages,
+          restoreImages,
           submitComposer,
-          chatOf,
-          watchChat,
+          code => t(contractErrorKey(code)),
         ),
       })
+      return true
     }
 
-    // A failing mount costs the action only: the decoration and the visibility
-    // layer above must not share its fate.
+    // ---- button-face takeover (hide the trigger, lend the panel) ----
+    const buttons = createButtonFace({
+      open: input => {
+        if (!canRewindIn(input.sessionId)) return false
+        if (!(input.anchor instanceof HTMLElement) || !input.anchor.isConnected) return false
+        return openRewindFor(input.sessionId, input.seq, input.anchor, input.text ?? '', input.placement)
+      },
+      available: canRewindIn,
+      readOwner,
+      isFullClaimed: () => takeover.getSnapshot().claimed,
+      setButtonTaken: taken => { takeover.setButtonTaken(taken) },
+      closePopover,
+    })
+    ctx.effect(() => () => buttons.dispose(), 'dsh-rewind button face')
+    try {
+      const face: RewindFace = { ...commandFace.service, buttons: buttons.service }
+      ctx.provide('dshRewind', face)
+    } catch (error) {
+      // Another copy of this bundle already owns the page-level services. The
+      // commands and the row action still work; the takeover channels are not
+      // this copy's to lend.
+      rewindLog.error('command', 'page-level service registration failed', error)
+    }
+
+    // A failing mount costs the action only: the command face and the
+    // visibility layer above must not share its fate.
     try {
       yield installRowAction({
         slots: ctx.slots as unknown as SlotLedger,
-        render: rewindActionRenderer(t, canRewindIn, openRewindFor, openEditFor),
+        render: rewindActionRenderer(
+          t,
+          canRewindIn,
+          (row, anchor) => { openRewindFor(row.sessionId, row.seq, anchor, row.text) },
+          takeover,
+        ),
       })
     } catch (error) {
       rewindLog.error('action', 'rewind action mount failed', error)
+    }
+
+    // The official user-row action seat: registered by id, so a duplicate
+    // bundle replaces its own entry instead of adding a second button.
+    try {
+      yield slots.inject(USER_ACTIONS_SLOT, () => slots.register(
+        { name: USER_ACTIONS_SLOT, id: 'dsh-rewind', locale: NS, order: 100 },
+        rewindSlotEntry(
+          canRewindIn,
+          (target, anchor, text) => { openRewindFor(target.sessionId, target.messageId, anchor, text) },
+          takeover,
+        ),
+      ))
+    } catch (error) {
+      rewindLog.error('action', 'rewind action slot registration failed', error)
+    }
+
+    // The pencil sits right after the rewind button in the same official slot.
+    try {
+      yield slots.inject(USER_ACTIONS_SLOT, () => slots.register(
+        { name: USER_ACTIONS_SLOT, id: 'dsh-rewind-edit', locale: NS, order: 110 },
+        editSlotEntry(
+          canRewindIn,
+          (info, anchor) => { openEditFor(info, anchor) },
+          takeover,
+        ),
+      ))
+    } catch (error) {
+      rewindLog.error('action', 'edit action slot registration failed', error)
     }
 
     // ---- pending (unclaimed) steering retract ----
@@ -625,24 +724,23 @@ export function apply(ctx: ClientContext): void {
     try {
       yield slots.inject(HEADER_ACTIONS_SLOT, () => slots.register(
         { name: HEADER_ACTIONS_SLOT, id: 'dsh-rewind-pending', order: 1000 },
-        createPendingBridge({ sessionOf, setComposerText, restoreImages, t, subscribeLocale }),
+        createPendingBridge({ sessionOf, setComposerText, restoreImages, t, subscribeLocale, takeover }),
       ))
     } catch (error) {
       rewindLog.error('retract', 'pending retract mount failed', error)
     }
 
-    /** The composer's text-holding element: the `contenteditable` div. */
-    const composerSurface = (): HTMLElement | null =>
-      document.querySelector<HTMLElement>(COMPOSER_EDITABLE_SELECTOR)
-
     yield () => {
+      stopTakeoverWatch()
+      takeover.dispose()
       // A live disable can land while the mode popover is open. The popover is
       // plain DOM plus document capture-phase key listeners, so it must be
       // closed with this fiber: otherwise the node and the key steal (↑/↓/Esc
       // routed away from the composer) outlive the unload, and a later remount
-      // would overwrite the singleton reference and leak both for good. The
-      // harness reaps the styled marker itself (owned-style fallback).
+      // would overwrite the singleton reference and leak both for good.
       closePopover()
+      // The loader no longer reaps style[data-plugin]; remove it with the fiber.
+      style.remove()
     }
   }, 'dsh-rewind client lifecycle')
 }

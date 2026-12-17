@@ -5,7 +5,7 @@ DeepSeek Harness plugin: **in-window conversation rewind to any earlier user mes
 English | [中文](README.zh.md)
 
 > [!NOTE]
-> This repository is a fork of [SiriLee/dsh-rewind](https://github.com/SiriLee/dsh-rewind) by `qyy2005`, adding **edit-and-resend**. The package is named `@qyy2005/dsh-rewind` and is **not published to npm**; see [Install](#install).
+> This repository is a fork of [SiriLee/dsh-rewind](https://github.com/SiriLee/dsh-rewind) by `qyy2005`, based on upstream v0.28.1 (DSH `0.3.0-rc.x`), adding **edit-and-resend** (with original images kept, a head-change guard, a withdrawal impact preview and pasted/dropped images). The package is named `@qyy2005/dsh-rewind` and is **not published to npm**; see [Install](#install).
 
 ![Rewind to an earlier message, with optional file restore](docs/preview.svg)
 
@@ -19,7 +19,7 @@ A deliberately focused plugin with one job: **rewind to any user message, no mat
 
 Every user message carries a **↶ rewind** button in its action row. Clicking it opens a mode-selection popover — "**rewind conversation only**" or "**rewind conversation and files**", the latter showing the file-change list for confirmation first. You can also pick and rewind conveniently via the **`/rewind` and `/undo` commands**.
 
-Your own messages also carry a **✏ pencil** button: open the edit panel, change the text, and the plugin withdraws everything after that message and re-sends the edited text — no need to rewind first and move the text back into the composer (see [Edit and resend](#edit-and-resend)).
+Your own messages also carry a **✏ pencil** button (right of ↶): open the edit panel, change the text, and the plugin withdraws everything after that message and re-sends the edited content — see [Edit and resend](#edit-and-resend).
 
 <table>
   <tr>
@@ -38,7 +38,7 @@ This fork is **not published to npm**, and `lib/` is not committed to git, so it
 
 ```sh
 # 1) build in the repository
-npm install
+npm ci
 npm run build
 
 # 2) install into a profile (replace <repo absolute path> with this checkout)
@@ -50,7 +50,7 @@ dsh plugin --profile <name> add file:<repo absolute path>
 <img src="assets/screenshots/add-plugin.png" width="600" alt="Add plugin dialog: enter the plugin source in the field"><br>
 
 > [!WARNING]
-> Fully quit and relaunch DSH after installing — a page refresh reloads the UI but not the plugin. The supported DSH range is declared by `engines.dsh` in `package.json` (currently `>=0.2.2-rc.1 <0.3.0-0`).
+> Fully quit and relaunch DSH after installing — a page refresh reloads the UI but not the plugin. The supported DSH range is declared by `engines.dsh` in `package.json` (currently `>=0.3.0-rc.1 <0.4.0-0`).
 
 ## Usage
 
@@ -62,13 +62,14 @@ dsh plugin --profile <name> add file:<repo absolute path>
 
 ### Edit and resend
 
-Your own messages carry a **✏** to the right of ↶. Clicking it opens the edit panel:
+Your own messages carry a **✏** to the right of ↶ (a separate action in the official `conversation.chat.user-actions` slot). Clicking it opens the edit panel:
 
-- The panel is prefilled with the message's full text; the message's timestamp sits in the top-right corner.
-- Paste a screenshot straight into the panel (`⌘/Ctrl+V`) or drop image files on it: thumbnails line up under the text, each removable with its ×. Images go out through the host's own attachment channel together with the edit.
-- Press the round send button: the plugin first rewinds to that message (the same execution path as ↶ — it only appends mask markers), then sends the edited text as a new turn. The session id does not change and no conversation is added to the sidebar.
-- The **⟲ roll files back too ·N** pill at the bottom of the panel also rolls back the file changes recorded after that turn (new files are deleted, edited files restored, deleted files recovered). The pill is absent when there is nothing to restore.
-- If sending fails, the panel stays open with the edited text intact so you can retry.
+- The panel is prefilled with the message's full text; images the original message carried appear as removable thumbnails under the text.
+- Paste a screenshot straight into the panel (`⌘/Ctrl+V`) or drop image files on it: new images join the same thumbnail rail, each removable with its ×.
+- The top shows the withdrawal impact: the **N messages** after this one will be withdrawn too; the number of file changes is on the **⟲ roll files back too ·N** pill, expandable into a per-path list (including `apply_patch` changes). The pill is absent when there is nothing to restore.
+- Press send: the plugin first rewinds to that message (v1 contract `preview → commit`, guarded by `headSeq`), then sends the edited text, the kept original images and the new images together. The session id does not change.
+- **Head-change guard**: if the conversation gained new content while you were editing, the send stops and says so, keeping the text and images; pressing send again accepts the fresh head. A race between preview and commit is refused by the host with `head-changed`, and nothing is lost either.
+- If sending fails, the panel stays open with text and images intact.
 
 Keyboard: `⌘/Ctrl+Enter` sends, `Enter` inserts a newline, `Esc` closes. Only your own ordinary messages get the pencil; `steering` rows keep just ↶.
 
@@ -79,7 +80,7 @@ Keyboard: `⌘/Ctrl+Enter` sends, `Enter` inserts a newline, `Esc` closes. Only 
 - **A rewind cannot be undone in place** — to carry the content forward, first disable the plugin so the withdrawn content shows again, then click **Branch into a new conversation** on the message just before the rewind; the new conversation's context will include it.
 - **Interruptions rewind too** — a `steering` message the model hasn't read yet is also a valid rewind target, and withdrawing it does not interrupt the current run.
 - **Rewinding a read message interrupts the running turn** — to ensure the rewind runs safely.
-- **Edit-and-resend shares the rewind path** — the host's rewind admission rules (subagent sessions, a target already masked by compaction, a running turn) apply to edit-and-resend as well.
+- **Edit-and-resend shares the rewind path** — the host's rewind admission rules (subagent sessions, side sessions, a target already masked by compaction, a running turn) apply to edit-and-resend as well.
 
 </details>
 
@@ -101,7 +102,6 @@ dsh plugin --profile <name> remove dsh-rewind-plugin
 
 # To also delete local data
 rm -rf <dsh home>/rewind-snapshots
-rm <dsh home>/snapshot-cleanup-last-sweep.json
 ```
 
 The plugin's configuration entries are stored in the current Profile's config file `cordis.patch.yml`. To clean up completely, delete the corresponding entries manually.
@@ -135,7 +135,7 @@ The whole design rests on two principles, simple but deliberate: **the conversat
 
 The file half follows Claude Code's checkpoint semantics — **partial tracking + checkpointing**, not a whole-tree snapshot. This trade-off saves space while still covering changes to tracked files:
 
-- **Partial tracking**: tracks all changes made by DSH's file editing tools (`write`, `edit`) — records the files it first touches and backs up their pre-edit status; it never backs up the whole workspace, so it's lightweight.
+- **Partial tracking**: tracks all changes made by DSH's file editing tools — records the files it first touches and backs up their pre-edit status; it never backs up the whole workspace, so it's lightweight.
 - **Checkpointing**: automatically captures the state of your **tracked files** before each prompt you send that starts a turn. External changes to tracked files such as a command run or a manual edit can be restored by a later rewind.
 - **Unchanged-not-stored**: when checkpointing, an unchanged file is never backed up; the same version from the previous checkpoint is reused instead of a copy.
 - **Accurate restore**: backups are the sole standard, checked against the real disk — **only files that actually differ are touched**. Backups are stored byte for byte, so the restored result matches the backups exactly, with no "ghost impact". Coverage is bounded by design: [File-rewind tracking boundary](docs/compat/tracking-boundary.md).
@@ -153,7 +153,6 @@ This plugin deliberately stays lightweight and focused on one thing — "convers
 
 ## Compatibility
 
-- Node.js `>=24.9.0`.
 - Supported DSH versions are declared by `package.json` `engines.dsh`.
 - Compatibility definition, verification method, and version alignment: see [docs/compat/audit.md](docs/compat/audit.md).
 
@@ -162,11 +161,23 @@ This plugin deliberately stays lightweight and focused on one thing — "convers
 
 ## Known limitations
 
-1. **Turn navigation keeps rewound turns** — the right-side turn navigation keeps an "unloaded" tick for each rewound turn, and hovering previews the withdrawn content. Only a display difference; no functional impact.
-2. **A far rewind may show a blank transcript** — when the target predates the loaded history, the conversation area goes blank; click **Load earlier** to page back until the history appears.
+1. **Turn navigation keeps rewound turns** — the left-side turn navigation keeps an "unloaded" tick for each rewound turn, and hovering previews the withdrawn content. Only a display difference; no functional impact.
+2. **A far rewind may show a blank transcript** — when the target predates the loaded history, the conversation area is blank until DSH pages the earlier history back.
 
 > [!NOTE]
 > Browser diagnostics are available; see [Browser diagnostics](docs/compat/diagnostics.md).
+
+## Engine contract
+
+dsh-rewind provides the contract. Third-party DSH plugins can use dsh-rewind as their rewind engine, call its core operations through the API, and provide their own entry point.
+
+- **Action interface.** Add a button, menu entry, or picker, and design how the user resumes from the withdrawn text — refill, edit, or another flow. Claim the action interface to replace the native trigger; this plugin's controls then hide.
+- **Button-level takeover.** Take over only the row action's trigger; your own button opens the engine's panel.
+- **Commands.** Add commands that call the engine, or take over `/rewind` and `/undo`; the engine unregisters its own commands while the takeover holds.
+- **Effects.** Rewind the conversation, restore workspace files, or do both in one operation. The caller chooses the mode.
+- **Packaging.** Optionally package the engine as a component of your plugin; your plugin then hosts its configuration.
+
+Details: [engine contract](docs/contracts/engine-v1.md) and [integration guide](docs/contracts/integration.md).
 
 ## Security
 
@@ -176,7 +187,7 @@ This plugin only appends rewind-marker events to the session log; it never delet
 
 ```sh
 npm install            # devDeps from the npm registry
-npm run check          # one-shot full gate: typecheck + test + build + verify:host + pack --dry-run
+npm run check          # one-shot full gate: typecheck + build + test + verify:host + pack --dry-run
 npm run typecheck      # tsc on all three surfaces (host + client + client-test)
 npm test               # vitest: all unit and compatibility suites
 npm run build          # esbuild: lib/index.js (host ESM) + lib/client.js (loader closure) + .d.ts

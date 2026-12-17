@@ -3,8 +3,8 @@
  * still owns (mode popover, failure toast, keyboard focus) and the cleanup
  * card's own CSS — the shared form frame (its unavailable, read-only, save, and
  * failure lines included) and the numeric field are the harness's components
- * now, so this pins only the block the card still owns — the auto-cleanup toggle
- * row and its hint.
+ * now, so this pins only the block the card still owns — the toggle rows, their
+ * hints, and the divider.
  *
  * Source-text on purpose: jsdom applies no stylesheet, so only a real browser
  * could assert these numbers by rendering.
@@ -76,6 +76,18 @@ describe('popover keyboard focus', () => {
     expect(allRules().get('.dsh-rewind-popover-option:focus-visible:not(:disabled)')).toEqual({
       background: 'var(--dsw-alias-interactive-bg-hover)',
       outline: 'none',
+    })
+  })
+})
+
+describe('the both mode row', () => {
+  // The both row's hint is the probe's status line; it swaps text on settle and
+  // must stay on one line, or the panel grows (the flicker this guards).
+  it('is clamped to one line so settling cannot resize the panel', () => {
+    expect(allRules().get('.dsh-rewind-popover-option-status')).toEqual({
+      'white-space': 'nowrap',
+      overflow: 'hidden',
+      'text-overflow': 'ellipsis',
     })
   })
 })

@@ -1,24 +1,23 @@
 /**
- * dsh-rewind flow half: the executed rewind command and its composer refill.
+ * dsh-rewind flow half: the executed rewind and its composer refill.
  *
- * This is the BEHAVIOR layer, deliberately free of any mounting decision. Both
- * the `/rewind` text flow (command decoration → mode popover) and, in A2, the
- * per-message action call {@link runRewindAndFill}; nothing here portals,
- * observes rows, or knows where the trigger sits.
+ * This is the BEHAVIOR layer, deliberately free of any mounting decision. It
+ * drives the v1 contract (preview → commit) and returns the withdrawn content
+ * to the composer; the confirmation binder is the preview's `headSeq`, so the
+ * commit either matches the state the user saw or fails without writing.
  *
- * The refill is event-driven: it runs only when THIS page performed the
- * rewind (the user confirmed moments ago). It must NEVER scan loaded history
- * for rewind commands — a session window opens with only the tail page, so
- * "a command already in the snapshot" cannot be told apart from "executed in
- * this page", and the old baseline heuristic refilled withdrawn text into the
- * composer after switching sessions or restarting dsh.
+ * The refill is event-driven: it runs only after THIS page's commit succeeded.
+ * It must never scan loaded history for rewind commands — a session window
+ * opens with only the tail page, so "a command already in the snapshot" cannot
+ * be told apart from "executed in this page", and a history heuristic refilled
+ * withdrawn text into the composer after switching sessions or restarting dsh.
  *
  * @module dsh-rewind/client/rewind-flow
  */
 
 import type { SessionFace } from '@deepseek-ai/dsh-api-session-controller/client'
-import { ENGINE_COMMAND, isExecutedRewindCommand, messageAttachmentsAt, messageTextAt, type ChatOf, type ChatWatch, type MessageImageRef } from './hidden.ts'
-import { knownCommandSeqs, waitForCommand } from './popover.ts'
+import { commitOverApi, previewOverApi, type RewindTarget } from './host-api.ts'
+import { imageRefsOf, type ImageBlockLike, type MessageImageRef } from './hidden.ts'
 import { rewindLog } from './log.ts'
 import { CLASS } from './styles.ts'
 
@@ -28,6 +27,9 @@ import { CLASS } from './styles.ts'
  * failure toast anchor both point at it.
  */
 const COMPOSER_EDITABLE_SELECTOR = '[data-composer-input]'
+
+/** The conversation root DSH marks with the session it renders. */
+const CONVERSATION_SESSION_SELECTOR = '[data-conversation-session]'
 
 /**
  * The session input facade's write face (structural, so the plugin
@@ -54,8 +56,8 @@ interface ComposerDraftWriter {
  * unavailable (non-Chromium only); best-effort. This is the DOM fallback of
  * the composer write (the primary channel is the `setDraft` facade).
  */
-function fillComposerEditable(text: string): boolean {
-  const editable = document.querySelector<HTMLElement>(COMPOSER_EDITABLE_SELECTOR)
+function fillComposerEditable(text: string, sessionId: string): boolean {
+  const editable = composerSurface(sessionId)
   if (editable === null) return false
   editable.focus()
   const selection = document.getSelection()
@@ -83,9 +85,11 @@ function fillComposerEditable(text: string): boolean {
  * last-resort and by `runRewindAndFill` to put the withdrawn target message
  * back into the composer after a rewind. Best-effort — no composer match means
  * false, never a throw.
+ * @param text - the draft text to write.
+ * @param sessionId - the session whose composer to target.
  */
-export function fillComposer(text: string): boolean {
-  return fillComposerEditable(text)
+export function fillComposer(text: string, sessionId: string): boolean {
+  return fillComposerEditable(text, sessionId)
 }
 
 /**
@@ -95,9 +99,10 @@ export function fillComposer(text: string): boolean {
  * restores the text. Never throws.
  * @param text - the withdrawn target message text.
  * @param facade - the session input draft writer, when reachable.
+ * @param sessionId - the session whose composer the DOM fallback targets.
  * @returns whether a channel applied the text.
  */
-export function writeComposer(text: string, facade: ComposerDraftWriter | undefined): boolean {
+export function writeComposer(text: string, facade: ComposerDraftWriter | undefined, sessionId: string): boolean {
   if (facade !== undefined) {
     try {
       facade.setDraft(text)
@@ -112,199 +117,218 @@ export function writeComposer(text: string, facade: ComposerDraftWriter | undefi
       // Fall through to the DOM channel (the facade must never kill the refill).
     }
   }
-  return fillComposer(text)
+  return fillComposer(text, sessionId)
+}
+
+/** One withdrawable image block, read from the preview's opaque attachments. */
+function imageRefsOfWithdraw(attachments: readonly unknown[]): readonly MessageImageRef[] {
+  return imageRefsOf(attachments as readonly ImageBlockLike[])
 }
 
 /**
- * Execute one rewind command and settle on its outcome. Shared by the refill
- * flow (rewind → put the withdrawn text back) and the edit flow (rewind → send
- * the edited text), so both wait on exactly the same executed marker.
- * @returns whether the rewind reached a successful execution.
+ * Execute one rewind through the v1 contract and, when the conversation effect
+ * succeeded, put the withdrawn target message's text and images back into the
+ * composer so the user can edit and re-send.
+ *
+ * @param session - the live session face the rewind targets.
+ * @param target - the target user message: its seq, or its durable message id.
+ * @param mode - `conversation` (context only) or `both` (context + files).
+ * @param isMainViewSession - fill only the session the main view retains.
+ * @param setComposerText - writes one session's composer draft.
+ * @param restoreImages - restores the target's images into the composer draft.
+ * @param failureText - localizes one stable contract failure code.
  */
-async function executeRewind(
-  session: SessionFace,
-  seq: number,
-  mode: 'chat' | 'both',
-  chatOf: ChatOf,
-  watchChat: ChatWatch,
-): Promise<boolean> {
-  // Exclude already-present executed-rewind nodes for this target BEFORE
-  // issuing the command: a repeated rewind of the same message must wait
-  // for THIS command's node, not settle on the previous one.
-  const known = knownCommandSeqs(session, chatOf, node => isExecutedRewindCommand(node, seq))
-  let result: Awaited<ReturnType<SessionFace['command']>>
-  try {
-    result = await session.command(`/${ENGINE_COMMAND} @${seq} ${mode}`)
-  } catch (error) {
-    // A command/teardown throw must never become a silent unhandled rejection
-    // on the `void runRewindAndFill(...)` call site.
-    rewindLog.warn('refill', `rewind command threw, skipping refill @${seq}`, error)
-    return false
-  }
-  if (!result.ok) {
-    // The Host rejected the call before any handler ran — e.g. a
-    // subagent-owned identity (`session/agent-busy`, "use subagent delivery"),
-    // or a command this Host does not have. Nothing was rewound: say so in the
-    // console instead of failing silently (SiriLee/dsh-rewind#26).
-    rewindLog.warn('refill', `rewind command rejected for @${seq}`, result.error)
-    return false
-  }
-  if (result.value?.matched !== true) {
-    rewindLog.warn('refill', `rewind command was not matched for @${seq}`)
-    return false
-  }
-  // The executed rewind lands as a CommandNode with a marker-carrying
-  // success outcome; wait for exactly that (longer than the preview route
-  // timeout: a running turn is cancelled first, which can take seconds).
-  let outcome: Awaited<ReturnType<typeof waitForCommand>>
-  try {
-    outcome = await waitForCommand(session, chatOf, node => isExecutedRewindCommand(node, seq) && !known.has(node.seq), 20_000, cb => watchChat(session.sessionId, cb))
-  } catch (error) {
-    rewindLog.warn('refill', `waiting for rewind @${seq} outcome threw`, error)
-    return false
-  }
-  if (outcome === null) {
-    rewindLog.warn('refill', `rewind @${seq} never settled within timeout, no refill`)
-    return false
-  }
-  if (outcome.kind !== 'success') {
-    // The host rejected the rewind (e.g. the target was shadowed by
-    // compaction and is no longer in the model context). The refusal is the
-    // correct behavior, but it must not fail silently — surface the host's
-    // reason instead.
-    showHint(outcome.text ?? 'rewind failed')
-    return false
-  }
-  return true
-}
-
-/**
- * Execute one rewind and, when it settles successfully, put the withdrawn
- * target message's text back into the composer so the user can edit and
- * re-send.
- */
-export async function runRewindAndFill(
-  session: SessionFace,
-  seq: number,
-  mode: 'chat' | 'both',
-  isMainViewSession: (sessionId: string) => boolean,
-  chatOf: ChatOf,
-  watchChat: ChatWatch,
-  setComposerText: (sessionId: string, text: string) => boolean,
-  restoreImages?: (sessionId: string, images: readonly MessageImageRef[]) => Promise<void>,
-): Promise<void> {
-  if (!await executeRewind(session, seq, mode, chatOf, watchChat)) return
-  // The user may have switched sessions while the rewind ran — fill only
-  // the composer of the session the rewind actually happened in.
-  if (!isMainViewSession(session.sessionId)) {
-    return
-  }
-  let text: string | undefined
-  let images: readonly MessageImageRef[] | undefined
-  try {
-    const chat = chatOf(session)
-    text = messageTextAt(chat, seq)
-    images = messageAttachmentsAt(chat, seq)
-  } catch (error) {
-    rewindLog.warn('refill', `reading target content for @${seq} threw`, error)
-    return
-  }
-  // Restore the withdrawn message's images FIRST: adding draft attachments
-  // never clobbers an in-progress draft, so this is NOT gated by the
-  // empty-composer guard below. Best-effort — a restore failure leaves the
-  // text refill intact (the image stays in the hidden history message).
-  if (restoreImages !== undefined && images !== undefined && images.length > 0) {
-    try {
-      await restoreImages(session.sessionId, images)
-    } catch (error) {
-      rewindLog.warn('refill', `image restore for @${seq} threw`, error)
-    }
-  }
-  if (text === undefined || text === '') {
-    return
-  }
-  // Empty-composer guard (Claude Code parity): never clobber a draft the user
-  // is already editing.
-  if (composerText().trim() !== '') {
-    return
-  }
-  try {
-    setComposerText(session.sessionId, text)
-  } catch (error) {
-    rewindLog.warn('refill', `composer refill @${seq} threw`, error)
-    return
-  }
-}
-
-/** One animation frame, so the composer's model commits the draft we just wrote. */
-function nextFrame(): Promise<void> {
-  return new Promise<void>(resolve => {
-    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => resolve())
-    else setTimeout(resolve, 0)
+/** Wait one frame so the composer's state settles before the submit. */
+function nextEditFrame(): Promise<void> {
+  return new Promise(resolve => {
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => { resolve() })
+    else setTimeout(() => { resolve() }, 0)
   })
 }
 
+/** Result of one edit-and-resend attempt; `code` is a stable failure label. */
+export interface EditSendResult {
+  readonly ok: boolean
+  readonly code?: string
+}
+
 /**
- * The edit half: withdraw every turn from `seq`, then send the edited text.
+ * Edit-and-resend (fork addition): withdraw from `target` through the v1
+ * contract, then send the edited text together with its kept/new images.
  *
- * The withdraw is the same `/rewind` command the ↶ action runs, so the host's
- * admission (subagent refusal, shadowed target, running turn) applies unchanged
- * and no second truncation mechanism exists in this plugin.
+ * Concurrency: the dialog captures the head seq it opened on. A submit first
+ * previews again; when the head moved while the user was composing, the
+ * attempt stops without writing and reports `changed`, keeping everything on
+ * screen. A second press of send accepts the new head and proceeds. The commit
+ * itself carries that previewed `headSeq`, so a change racing between preview
+ * and commit is refused by the host (`head-changed`).
  *
- * The images the dialog accepted (pasted or dropped) enter the composer's own
- * draft through `attachImages` after the text write and before the submit, so
- * the host owns their upload exactly as it does for a dragged-in image; a
- * refusal keeps the dialog open with the images still on screen.
- * @returns whether the edited text was handed to the composer and sent.
+ * @param session - live session face.
+ * @param target - target message: seq or durable message id.
+ * @param text - edited text.
+ * @param mode - `conversation` or `both` (conversation + files).
+ * @param images - kept original images plus newly pasted/dropped images.
+ * @param fallbackRefs - original refs whose bytes could not be read locally.
+ * @param getBaselineHead - the head seq captured when the dialog opened.
+ * @param setBaselineHead - updates the accepted baseline.
+ * @param isMainViewSession - write the composer only in the main-view session.
+ * @param setComposerText - writes one session's composer draft.
+ * @param attachImages - admits files into the composer's own draft.
+ * @param restoreImages - host-side restore for unreadable original refs.
+ * @param submitComposer - the facade's adjudicated submit.
+ * @param failureText - localizes a contract failure code (hints only).
  */
 export async function runEditAndResend(
   session: SessionFace,
-  seq: number,
+  target: RewindTarget,
   text: string,
-  mode: 'chat' | 'both',
+  mode: 'conversation' | 'both',
   images: readonly File[],
+  fallbackRefs: readonly MessageImageRef[],
+  getBaselineHead: () => number | undefined,
+  setBaselineHead: (head: number) => void,
   isMainViewSession: (sessionId: string) => boolean,
   setComposerText: (sessionId: string, text: string) => boolean,
   attachImages: (sessionId: string, files: readonly File[]) => Promise<boolean>,
+  restoreImages: ((sessionId: string, images: readonly MessageImageRef[]) => Promise<void>) | undefined,
   submitComposer: (sessionId: string) => boolean,
-  chatOf: ChatOf,
-  watchChat: ChatWatch,
-): Promise<boolean> {
-  if (!await executeRewind(session, seq, mode, chatOf, watchChat)) return false
-  if (!isMainViewSession(session.sessionId)) return false
+  failureText?: (code: string) => string,
+): Promise<EditSendResult> {
+  const sessionId = session.sessionId
+  const preview = await previewOverApi(sessionId, target)
+  if (preview === null) {
+    rewindLog.warn('edit', `edit preview timed out for ${String(target)}`)
+    showHint(sessionId, failureText?.('internal') ?? 'internal')
+    return { ok: false, code: 'internal' }
+  }
+  if (preview.kind === 'error') {
+    rewindLog.warn('edit', `edit preview rejected ${String(target)}: ${preview.code}`, preview.message)
+    return { ok: false, code: preview.code }
+  }
+  const headSeq = preview.value.headSeq
+  const baseline = getBaselineHead()
+  if (baseline === undefined) {
+    setBaselineHead(headSeq)
+  } else if (headSeq !== baseline) {
+    // The conversation moved while the user was editing. Keep the draft and
+    // let the next press accept the fresh head instead of silently withdrawing
+    // content the user never saw.
+    setBaselineHead(headSeq)
+    return { ok: false, code: 'changed' }
+  }
+  const committed = await commitOverApi(sessionId, target, headSeq, mode)
+  if (committed === null) {
+    rewindLog.warn('edit', `edit commit timed out for ${String(target)}`)
+    return { ok: false, code: 'internal' }
+  }
+  if (committed.kind === 'error') {
+    rewindLog.warn('edit', `edit commit rejected ${String(target)}: ${committed.code}`, committed.message)
+    return { ok: false, code: committed.code }
+  }
+  if (committed.value.files?.applied === false) {
+    rewindLog.warn('edit', `file effect unavailable for ${String(target)}: ${committed.value.files.reason}`)
+  }
+  if (!isMainViewSession(sessionId)) return { ok: false, code: 'internal' }
   try {
-    if (!setComposerText(session.sessionId, text)) {
-      showHint('the composer did not accept the edited text')
-      return false
+    if (!setComposerText(sessionId, text)) return { ok: false, code: 'composer' }
+    if (!await attachImages(sessionId, images)) return { ok: false, code: 'attach' }
+    if (restoreImages !== undefined && fallbackRefs.length > 0) {
+      try {
+        await restoreImages(sessionId, fallbackRefs)
+      } catch (error) {
+        rewindLog.warn('edit', 'fallback image restore threw', error)
+      }
     }
-    if (!await attachImages(session.sessionId, images)) {
-      showHint('the composer did not accept the images')
-      return false
-    }
-    await nextFrame()
-    if (!submitComposer(session.sessionId)) {
-      showHint('could not send the edited message')
-      return false
-    }
-    return true
+    await nextEditFrame()
+    if (!submitComposer(sessionId)) return { ok: false, code: 'submit' }
+    return { ok: true }
   } catch (error) {
-    rewindLog.warn('refill', `edit send @${seq} threw`, error)
-    return false
+    rewindLog.warn('edit', `edit send for ${String(target)} threw`, error)
+    return { ok: false, code: 'internal' }
+  }
+}
+
+export async function runRewindAndFill(
+  session: SessionFace,
+  target: RewindTarget,
+  mode: 'conversation' | 'both',
+  isMainViewSession: (sessionId: string) => boolean,
+  setComposerText: (sessionId: string, text: string) => boolean,
+  restoreImages?: (sessionId: string, images: readonly MessageImageRef[]) => Promise<void>,
+  failureText?: (code: string) => string,
+): Promise<void> {
+  const textOfFailure = (code: string): string => failureText?.(code) ?? code
+  const preview = await previewOverApi(session.sessionId, target)
+  if (preview === null) {
+    rewindLog.warn('refill', `preview request timed out for ${target}; no rewind`)
+    showHint(session.sessionId, textOfFailure('internal'))
+    return
+  }
+  if (preview.kind === 'error') {
+    rewindLog.warn('refill', `preview rejected ${target}: ${preview.code}`, preview.message)
+    showHint(session.sessionId, textOfFailure(preview.code))
+    return
+  }
+  const withdraw = preview.value.withdraw
+  const result = await commitOverApi(session.sessionId, target, preview.value.headSeq, mode)
+  if (result === null) {
+    rewindLog.warn('refill', `commit request timed out for ${target}`)
+    showHint(session.sessionId, textOfFailure('internal'))
+    return
+  }
+  if (result.kind === 'error') {
+    rewindLog.warn('refill', `commit rejected ${target}: ${result.code}`, result.message)
+    showHint(session.sessionId, textOfFailure(result.code))
+    return
+  }
+  if (result.value.files?.applied === false) {
+    rewindLog.warn('refill', `file effect unavailable for ${target}: ${result.value.files.reason}`)
+  }
+  // The user may have switched sessions while the commit ran — fill only the
+  // composer of the session the rewind actually happened in.
+  if (!isMainViewSession(session.sessionId)) return
+  // Restore the withdrawn message's images FIRST: adding draft attachments
+  // never clobbers an in-progress draft, so this is NOT gated by the
+  // empty-composer guard below. Best-effort — a restore failure leaves the text
+  // refill intact.
+  const images = imageRefsOfWithdraw(withdraw.attachments)
+  if (restoreImages !== undefined && images.length > 0) {
+    try {
+      await restoreImages(session.sessionId, images)
+    } catch (error) {
+      rewindLog.warn('refill', `image restore for ${target} threw`, error)
+    }
+  }
+  if (withdraw.text === '') return
+  // Empty-composer guard (Claude Code parity): never clobber a draft the user
+  // is already editing.
+  if (composerText(session.sessionId).trim() !== '') return
+  try {
+    setComposerText(session.sessionId, withdraw.text)
+  } catch (error) {
+    rewindLog.warn('refill', `composer refill ${target} threw`, error)
   }
 }
 
 /**
  * The composer's text-holding element: the Lexical `contenteditable`
  * div `[data-composer-input]` (the facade `setDraft` is preferred in
- * `writeComposer`; this DOM path is the fallback).
+ * `writeComposer`; this DOM path is the fallback). Scoped to the conversation
+ * root DSH marks with `data-conversation-session`, so another mounted view's
+ * composer can never be read or written.
+ * @param sessionId - the session whose composer to find.
  */
-function composerSurface(): HTMLElement | null {
-  return document.querySelector<HTMLElement>(COMPOSER_EDITABLE_SELECTOR)
+export function composerSurface(sessionId: string): HTMLElement | null {
+  for (const surface of document.querySelectorAll<HTMLElement>(COMPOSER_EDITABLE_SELECTOR)) {
+    const owner = surface.closest<HTMLElement>(CONVERSATION_SESSION_SELECTOR)
+    if (owner?.dataset.conversationSession === sessionId) return surface
+  }
+  return null
 }
 
 /** Transient status toast above the composer (rewind-failure notification). */
-function showHint(text: string): void {
-  const surface = composerSurface()
+function showHint(sessionId: string, text: string): void {
+  const surface = composerSurface(sessionId)
   const hint = document.createElement('div')
   hint.className = CLASS.guardHint
   hint.setAttribute('role', 'status')
@@ -320,10 +344,11 @@ function showHint(text: string): void {
 }
 
 /** The current composer draft: the contenteditable `textContent`.
- * Empty when the composer is absent. Exported as a test seam (the
- * empty-composer guard in `runRewindAndFill`). */
-export function composerText(): string {
-  const surface = composerSurface()
+ * Empty when this session's composer is absent. Exported as a test seam (the
+ * empty-composer guard in `runRewindAndFill`).
+ * @param sessionId - the session whose composer to read. */
+export function composerText(sessionId: string): string {
+  const surface = composerSurface(sessionId)
   if (surface === null) return ''
   return surface.textContent ?? ''
 }

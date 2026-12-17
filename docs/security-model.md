@@ -15,8 +15,8 @@ The plugin runs in the DSH host process and therefore holds the host user's
 filesystem authority — it reads and writes files with plain `node:fs`. The
 following are treated as **untrusted inputs**:
 
-- **Model arguments** — the `file_path` field of `write` / `edit` tool calls
-  (it names the paths the checkpoint store records).
+- **Model arguments** — the paths and patch text of file-mutation tool calls
+  (they name the paths the checkpoint store records).
 - **Session log contents** — events are parsed structurally; a hostile or
   malformed id must never escape the store root.
 - **Current worktree state** — restore planning reconciles against the live
@@ -51,22 +51,21 @@ per-message ↶ button or `/rewind`), and only when all of the following hold:
    session's store, over paths that session's own tools tracked.
 
 **Concurrency scope:** the guard serializes concurrent *rewinds* of one session;
-it does not stop other processes from changing the workspace. The plan is
-reconciled against the live disk at plan time; apply re-checks the location and
-final component but not content, so a file changed in that window is overwritten
-by the restore. There is no pre-restore capture or rollback, and per-file
-failures are reported rather than hidden.
+other processes can change the workspace during a rewind. The plan is reconciled
+against the live disk at plan time; apply re-checks the location and final
+component, then writes the checkpoint state, so content changed in that window
+is replaced by that state. Per-file failures are reported individually.
 
 A failed gate fails closed: an invalid target, a missing store, a missing
 checkpoint, or a cancelled invocation aborts the rewind with an error. A store
 written by a **newer** build is refused as a whole — no checkpoint or version is
-read, written or restored — while the conversation rewind still works. An
-explicit clear or the age-based sweep is a whole-directory operation, so it does
-not consult the store version.
+read, written or restored — while the conversation rewind still works. The
+age-based sweep is a whole-directory operation, so it does not consult the store
+version.
 
-**Automatic store deletion.** Two things delete session checkpoint directories: the opt-in
-`snapshot-auto-cleanup` sweep (off by default) removes whole directories of
-long-inactive sessions; separately, the new storage is discarded when the
+**Automatic store deletion.** Two things delete session checkpoint directories:
+the opt-in automatic snapshot cleanup (off by default) removes whole directories
+of long-inactive sessions; separately, the new storage is discarded when the
 session format has changed (a DSH upgrade) or the store marker is not this
 build's; old members are untouched. Both stay confined to the store root, never
 follow a symlink out of it, never touch the conversation log, and the sweep

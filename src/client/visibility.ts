@@ -16,11 +16,13 @@
  */
 
 import {
-  ENGINE_COMMANDS,
+  RETIRED_REWIND_COMMAND,
+  hasRewindMarker,
   rewindCutsOf,
   type ChatConversationViewNode,
   type RewindCut,
 } from './hidden.ts'
+import { registerRewindMarker } from './marker-node.ts'
 import { rewindLog } from './log.ts'
 
 interface BuilderLike {
@@ -59,6 +61,8 @@ interface BindingLike {
 
 interface UiConversationLike {
   readonly views?: ViewsLike
+  /** Public Conversation Definition registry; publishes the marker node. */
+  readonly events?: { register(definition: unknown): () => void }
   binding?(sessionId: string): BindingLike | undefined
 }
 
@@ -84,8 +88,11 @@ interface PatchRecord {
   readonly wrapper: () => unknown
 }
 
-let patches = new Map<object, PatchRecord>()
-let currentCleanup: (() => void) | undefined
+/** One install's mutable wiring; never shared between plugin mounts. */
+interface VisibilityInstall {
+  readonly patches: Map<object, PatchRecord>
+  cleanup?: () => void
+}
 
 /**
  * Wrap the registered `chat` view builder so rewind spans enter the builder as
@@ -94,18 +101,19 @@ let currentCleanup: (() => void) | undefined
  */
 export function installChatViewVisibility(ctx: VisibilityContext): void {
   let stopped = false
+  const installed: VisibilityInstall = { patches: new Map() }
   const start = (): (() => void) => {
     const scope = ctx.inject?.(['uiConversation'], child => {
-      if (!stopped) installOn(child.get('uiConversation') as UiConversationLike | undefined, ctx.sessions)
+      if (!stopped) installOn(child.get('uiConversation') as UiConversationLike | undefined, ctx.sessions, installed)
     })
     // Contexts without `inject` (tests) read the service once.
     if (ctx.inject === undefined) {
-      installOn(ctx.get('uiConversation') as UiConversationLike | undefined, ctx.sessions)
+      installOn(ctx.get('uiConversation') as UiConversationLike | undefined, ctx.sessions, installed)
     }
     return () => {
       stopped = true
-      currentCleanup?.()
-      currentCleanup = undefined
+      installed.cleanup?.()
+      installed.cleanup = undefined
       if (typeof scope === 'function') scope()
     }
   }
@@ -116,17 +124,30 @@ export function installChatViewVisibility(ctx: VisibilityContext): void {
   ctx.effect(start, 'dsh-rewind chat visibility')
 }
 
-function installOn(ui: UiConversationLike | undefined, sessions: SessionsLike | undefined): void {
-  currentCleanup?.()
-  currentCleanup = undefined
+function installOn(ui: UiConversationLike | undefined, sessions: SessionsLike | undefined, installed: VisibilityInstall): void {
+  installed.cleanup?.()
+  installed.cleanup = undefined
   if (ui?.views === undefined) return
+
+  // The marker Definition is the durable cut source (I9). It must be registered
+  // before the first Chat builder runs so the marker node is already present.
+  let disposeMarker: (() => void) | undefined
+  try {
+    if (ui.events === undefined) {
+      rewindLog.error('visibility', 'uiConversation.events is unavailable; rewind spans cannot be derived')
+    } else {
+      disposeMarker = registerRewindMarker(ui.events)
+    }
+  } catch (error) {
+    rewindLog.error('visibility', 'rewind-marker registration failed', error)
+  }
 
   const views = ui.views
   const ensure = (): void => {
     try {
       const definition = views.entries().find(candidate => candidate.target === 'chat')
       if (definition === undefined || typeof definition.create !== 'function') return
-      const current = patches.get(definition)
+      const current = installed.patches.get(definition)
       const create = definition.create
       if (current !== undefined && create === current.wrapper) return
       const wrapper = function wrappedChatBuilder(this: unknown): unknown {
@@ -134,7 +155,7 @@ function installOn(ui: UiConversationLike | undefined, sessions: SessionsLike | 
       }
       const mutable = definition as { create?: () => unknown }
       mutable.create = wrapper
-      patches.set(definition, { original: create, wrapper })
+      installed.patches.set(definition, { original: create, wrapper })
       rewindLog.info('visibility', 'installed Chat snapshot visibility wrapper')
       rebuildOpenSessions(ui, sessions)
     } catch (error) {
@@ -149,20 +170,21 @@ function installOn(ui: UiConversationLike | undefined, sessions: SessionsLike | 
     rewindLog.warn('visibility', 'Chat view subscription failed', error)
   }
   ensure()
-  currentCleanup = () => {
+  installed.cleanup = () => {
     unsubscribe?.()
-    restorePatches()
+    disposeMarker?.()
+    restorePatches(installed)
     // Existing builders keep the wrapper until recreated.
     rebuildOpenSessions(ui, sessions)
   }
 }
 
-function restorePatches(): void {
-  for (const [definition, record] of patches) {
+function restorePatches(installed: VisibilityInstall): void {
+  for (const [definition, record] of installed.patches) {
     const mutable = definition as { create?: () => unknown }
     if (mutable.create === record.wrapper) mutable.create = record.original
   }
-  patches = new Map()
+  installed.patches.clear()
 }
 
 function rebuildOpenSessions(ui: UiConversationLike, sessions: SessionsLike | undefined): void {
@@ -189,7 +211,7 @@ function rebuildOpenSessions(ui: UiConversationLike, sessions: SessionsLike | un
  */
 export class RewindVisibilityBuilder implements BuilderLike {
   private originals = new Map<string, ChatConversationViewNode>()
-  private commands = new Map<string, ChatConversationViewNode>()
+  private markers = new Map<string, ChatConversationViewNode>()
   private byTurn = new Map<number, Map<string, ChatConversationViewNode>>()
   private turnProcess = new Map<number, string>()
   private derived = new Map<string, ChatConversationViewNode>()
@@ -212,17 +234,17 @@ export class RewindVisibilityBuilder implements BuilderLike {
 
   apply(input: BuilderApplyInput): unknown {
     const affected = new Set<number>()
-    let commandsChanged = false
+    let markersChanged = false
     for (const node of input.upserts) {
       const previous = this.originals.get(node.key)
       const previousTurn = previous === undefined ? undefined : turnOf(previous)
       const nextTurn = turnOf(node)
       if (previousTurn !== undefined) affected.add(previousTurn)
       if (nextTurn !== undefined) affected.add(nextTurn)
-      if (previous?.kind === 'command' || node.kind === 'command') commandsChanged = true
+      if ((previous !== undefined && hasRewindMarker(previous)) || hasRewindMarker(node)) markersChanged = true
       this.setOriginal(node)
     }
-    if (commandsChanged) this.refreshCuts()
+    if (markersChanged) this.refreshCuts()
     if (this.cutSignature !== this.lastSignature) {
       this.lastSignature = this.cutSignature
       return this.inner.replace({ nodes: this.deriveAll(), timeline: input.timeline, ...changed(input) })
@@ -254,7 +276,7 @@ export class RewindVisibilityBuilder implements BuilderLike {
 
   private setAll(nodes: readonly ChatConversationViewNode[]): void {
     this.originals.clear()
-    this.commands.clear()
+    this.markers.clear()
     this.byTurn.clear()
     this.turnProcess.clear()
     this.derived.clear()
@@ -266,7 +288,7 @@ export class RewindVisibilityBuilder implements BuilderLike {
     const previous = this.originals.get(node.key)
     if (previous !== undefined) this.unindex(previous)
     this.originals.set(node.key, node)
-    if (node.kind === 'command') this.commands.set(node.key, node)
+    if (hasRewindMarker(node)) this.markers.set(node.key, node)
     const turn = turnOf(node)
     if (turn === undefined) return
     const members = this.byTurn.get(turn) ?? new Map<string, ChatConversationViewNode>()
@@ -276,7 +298,7 @@ export class RewindVisibilityBuilder implements BuilderLike {
   }
 
   private unindex(node: ChatConversationViewNode): void {
-    if (node.kind === 'command') this.commands.delete(node.key)
+    if (hasRewindMarker(node)) this.markers.delete(node.key)
     const turn = turnOf(node)
     if (turn === undefined) return
     const members = this.byTurn.get(turn)
@@ -295,7 +317,7 @@ export class RewindVisibilityBuilder implements BuilderLike {
   }
 
   private refreshCuts(): void {
-    this.cuts = rewindCutsOf(this.commands.values())
+    this.cuts = rewindCutsOf(this.markers.values())
     this.cutSignature = JSON.stringify(
       this.cuts.map(cut => `${cut.target}:${cut.marker}`).sort(),
     )
@@ -318,16 +340,18 @@ export class RewindVisibilityBuilder implements BuilderLike {
 
   private deriveOne(node: ChatConversationViewNode, cuts: readonly RewindCut[]): ChatConversationViewNode {
     const base = this.originals.get(node.key) ?? node
+    if (hasRewindMarker(base)) return hidden(base)
     if (base.kind === 'command') {
       const command = base.data as {
         name?: string | null
         args?: string | null
         outcome?: { kind?: string; sourceEventSeq?: number } | null
       }
-      if (command.name !== undefined && command.name !== null && ENGINE_COMMANDS.has(command.name)) {
+      if (command.name === RETIRED_REWIND_COMMAND) {
         const args = command.args ?? ''
         const probe = args.includes('preview') || args.includes('__candidates')
-        const executed = command.outcome?.kind === 'success' && command.outcome.sourceEventSeq !== undefined
+        // A successful retained-engine command is a rewind row.
+        const executed = command.outcome?.kind === 'success'
         if (probe || executed) return hidden(base)
       }
       return base

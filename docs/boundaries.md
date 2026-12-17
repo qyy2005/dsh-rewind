@@ -26,22 +26,22 @@ Two rules keep it small:
 
 | Boundary | Classification | Why it sits here | The need is served by |
 | --- | --- | --- | --- |
-| File restore covers the agent's `write`/`edit` text edits and the tracked list, not the whole tree | By design | The checkpoint model has this boundary; whole-tree history is a different product | Git, or the snapshot tool the project already uses |
+| File restore covers the agent's write-class tool edits and the tracked list, not the whole tree | By design | The checkpoint model has this boundary; whole-tree history is a different product | Git, or the snapshot tool the project already uses |
 | A rewind is one-way; the session log is append-only | By design | Append-only is the audit and crash-safety foundation; the cut is a replace operation | DSH "branch into a new conversation" |
 | Adaptation follows upstream | By design | DSH is a developer preview; one adapted line keeps behavior stable and the gate meaningful | The release built for your DSH line |
-| Hiding and the message action join the official path on private seams | Upstream constraint | No public seat exists; only the host's own path keeps behavior and timing identical | An upstream seat; until then, the seams are re-checked per DSH line |
+| Hiding and the steering action join the official path on private seams | Upstream constraint | Only durable user rows have an official action seat; hiding, steering and unread steering do not | An upstream seat; until then, the seams are re-checked per DSH line |
 | Subagent sessions are not tracked | By design | A subagent owns its own session; the parent has no authority over its files | The subagent's session, or Git |
 | No whole-tree snapshot, no git operations | By design | Workspace history already has an owner; refs and the index belong to the project's own workflows | Git |
 
 ## The file boundary
 
-The workflow this plugin targets is an agent editing text through `write` and
-`edit`. The record is deterministic by construction: at each user-message
-boundary, before the turn runs, the plugin re-reads every tracked file and
-records its state in the checkpoint. A file not yet tracked enters the record at
-first touch, with its pre-touch state. A restore writes back only backups,
-reconciled against the live disk. The mechanics and the exact cases are in the
-[file-rewind tracking boundary](compat/tracking-boundary.md).
+The workflow this plugin targets is an agent editing text through the
+write-class tools. The record is deterministic by construction: at each
+user-message boundary, before the turn runs, the plugin re-reads every tracked
+file and records its state in the checkpoint. A file not yet tracked enters the
+record at first touch, with its pre-touch state. A restore writes back only
+backups, reconciled against the live disk. The mechanics and the exact cases
+are in the [file-rewind tracking boundary](compat/tracking-boundary.md).
 
 The boundary follows from the model: a file that no write-class tool ever handled
 never enters the tracked list, and a stretch of state the plugin did not back up
@@ -50,8 +50,8 @@ cannot be written back. It prefers to write nothing over guessing:
 - no history before the first write-class touch;
 - no restore across a stretch that was not backed up (over the per-file cap,
   snapshots switched off);
-- no tracking for external edits to files outside the list, or for write tools
-  outside the default `write`/`edit` pair that a custom composition mounts.
+- no tracking for external edits to files outside the list, or for
+  file-mutation tools the plugin does not track.
 
 This is the checkpoint model Claude Code uses. The boundary comes from the model
 itself: checkpoints cover edits within the session, and workspace history beyond
@@ -128,19 +128,19 @@ The mechanics are in [release & DSH version alignment](release/release.md).
 
 ## Private seams on the official path
 
-Hiding a withdrawn span and offering a rewind action are the same problem: the
-host has no public seat for either. The plugin does not mirror them from the
-outside; it joins the path the harness itself uses — the Chat builder's
-`visibility` input for the span, and the row's own actions row for the action.
-The only cost is maintenance: the seams are re-checked when DSH moves, and the
-inventory lives in the [compatibility audit](compat/audit.md).
+Hiding a withdrawn span still has no public seat, and neither do steering rows or
+unread steering bubbles; only durable user rows do (`conversation.chat.user-actions`).
+The plugin joins the path the harness itself uses — `visibility` for the span,
+that slot for a user row, the row's own actions row for a steering row. The seams
+are re-checked when DSH moves; the inventory lives in the
+[compatibility audit](compat/audit.md).
 
 The gain is that the plugin behaves like the official UI rather than beside it:
 
 - **Hiding takes the official path** — a withdrawn row leaves ordering, grouping
   and turn navigation exactly as an official hidden row does, because it is one.
 - **The action shares the row's own controls** — a sibling of Copy in the same
-  commit, so it appears, hides and unmounts with it, with no timing of its own.
+  actions row, so it appears, hides and unmounts with it, with no timing of its own.
 - **The rest of the UI pays nothing** — the action is part of the render, not an
   observation of it: no transcript-wide DOM scan, no re-query per change, so no
   other part of the interface slows down or changes behavior. (The unread
@@ -148,8 +148,8 @@ The gain is that the plugin behaves like the official UI rather than beside it:
   gated by the inbox.)
 
 Where there is no official path to join — an in-process paged read — the plugin
-does without: a manual "Load earlier" instead of pagination that accounts for
-the hidden rows.
+does without: the host's own history loading instead of pagination that accounts
+for the hidden rows.
 
 ## Subagents, and what "minimal" means
 

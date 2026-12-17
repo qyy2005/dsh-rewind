@@ -2,7 +2,11 @@
  * The rewind mode-selection popover (plain DOM, no React). Step two of the
  * `/rewind` text flow: the target is already fixed (the picked message); the
  * popover offers the two modes. Choosing "both" fetches the impact list over
- * the host `/api` preview route and shows it before confirming.
+ * the v1 contract preview route and shows it before confirming.
+ *
+ * The modes step keeps ONE shape while the background probe resolves: the
+ * "conversation and files" entry stays mounted and only its hint and disabled
+ * flag change, so the panel never resizes (the old note-box swap flashed).
  *
  * Keyboard: ↑/↓ move focus across the step's ACTION buttons only (the two
  * modes, or the confirm button on the impact step), Enter activates the
@@ -15,21 +19,19 @@
  */
 
 import type { SessionFace } from '@deepseek-ai/dsh-api-session-controller/client'
-import type { CommandNode } from '@deepseek-ai/dsh-client-ui-conversation/client'
-import { chatNodesOf, type ChatOf, type ChatWatch, type HiddenChat } from './hidden.ts'
-import type { PreviewCall, PreviewOutcome } from './host-api.ts'
+import type { PreviewCall, PreviewOutcome, RewindTarget } from './host-api.ts'
+import { imageRefsOf, type ImageBlockLike, type MessageImageRef } from './hidden.ts'
+import { availabilityKey, contractErrorKey } from './errors.ts'
 import type { RewindKey } from './locales.ts'
-import { guardPlacement } from './placement-guard.ts'
+import { rewindLog } from './log.ts'
 import { CLASS } from './styles.ts'
 
 type Translate = (key: RewindKey, params?: Record<string, unknown>) => string
 
 export interface PopoverOptions {
   readonly session: SessionFace
-  /** The target message seq. */
-  readonly seq?: number
-  /** The target message time. */
-  readonly time?: number
+  /** The target message: its log seq, or its durable message id. */
+  readonly target?: RewindTarget
   readonly preview: string
   /** The element the popover is positioned against (outside-click ignore target). */
   readonly anchor: HTMLElement
@@ -38,15 +40,27 @@ export interface PopoverOptions {
   readonly t: Translate
   /**
    * Execute one rewind in the given mode. The popover closes itself first;
-   * the callback owns the command + composer-refill lifecycle (see
+   * the callback owns the preview/commit + composer-refill lifecycle (see
    * runRewindAndFill in rewind-flow.ts).
    */
-  readonly onRewind?: (mode: 'chat' | 'both') => void
+  readonly onRewind?: (mode: 'conversation' | 'both') => void
+  /** Live file-checkpointing policy, for the incomplete-restore note. */
+  readonly checkpointingEnabled?: boolean
+  /** Preview transport for this popover; defaults to the unavailable channel. */
+  readonly previewCall?: PreviewCall
+  /** Return the keyboard to this session's composer when the popover closes. */
+  readonly focusComposer?: (sessionId: string) => void
   /** Pending variant: retract a pre-sent steering message (single-confirm flow). */
   readonly retract?: { readonly itemId: string; readonly text: string | null }
   /** Pending variant: executed after the retract confirm closes the popover. */
   readonly onRetract?: () => void
 }
+
+/*
+ * The live popover's state. One popover exists at a time; closePopover clears
+ * every reference, so an unload cannot retain an element, a session id or a
+ * composer callback.
+ */
 
 /** The single live popover element, or null when closed. */
 let popoverEl: HTMLElement | null = null
@@ -59,19 +73,8 @@ let disposeOutside: (() => void) | null = null
 /** The session whose popover currently holds the keyboard, or null. */
 let liveSessionId: string | null = null
 
-/** The plugin's composer focus channel; the harness's own `focusComposer` shape. */
-let composerFocuser: ((sessionId: string) => void) | null = null
-
-/** Monotonic identity for one popover's CSS anchor name. */
-let anchorSequence = 0
-
-/**
- * Register the composer focus channel (called once by the client plugin).
- * @param focus - returns the keyboard to one session's composer, caret included.
- */
-export function registerComposerFocuser(focus: (sessionId: string) => void): void {
-  composerFocuser = focus
-}
+/** The live popover's composer focus callback; cleared with the popover. */
+let liveComposerFocus: ((sessionId: string) => void) | null = null
 
 /** Announce that `anchor` now owns the popover. */
 function markOpen(anchor: HTMLElement): void {
@@ -98,102 +101,20 @@ export function closePopover(): void {
   markClosed()
   const sessionId = liveSessionId
   liveSessionId = null
+  const focus = liveComposerFocus
+  liveComposerFocus = null
   if (sessionId !== null) {
     try {
-      composerFocuser?.(sessionId)
+      focus?.(sessionId)
     } catch {
       // Focus is presentation; the popover is already gone.
     }
   }
 }
 
-/** Find the newest rewind command node matching a predicate. */
-function findCommand(chat: HiddenChat | undefined, match: (node: CommandNode) => boolean): CommandNode | undefined {
-  if (chat === undefined) return undefined
-  let found: CommandNode | undefined
-  // `nodes.values()` includes command rows the visibility layer hid, and its
-  // order is store insertion order — not anchor order. Compare seq so a hidden
-  // command still settles the wait instead of being missed.
-  for (const node of chatNodesOf(chat)) {
-    if (node.kind !== 'command') continue
-    const command = node.data as CommandNode
-    if (!match(command)) continue
-    if (found === undefined || command.seq >= found.seq) found = command
-  }
-  return found
-}
-
-/**
- * Seqs of the command nodes currently matching `match`. Sample BEFORE issuing
- * a new command of the same shape so the subsequent wait can exclude them: a
- * repeated rewind of the same target must not settle on the previous command's
- * stale outcome.
- */
-export function knownCommandSeqs(session: SessionFace, chatOf: ChatOf, match: (node: CommandNode) => boolean): Set<number> {
-  const known = new Set<number>()
-  const chat = chatOf(session)
-  if (chat === undefined) return known
-  for (const node of chatNodesOf(chat)) {
-    if (node.kind !== 'command') continue
-    const command = node.data as CommandNode
-    if (match(command)) known.add(command.seq)
-  }
-  return known
-}
-
-/**
- * Resolve the outcome of the newest matching rewind command by watching the
- * session snapshot (command/run + command/done land as one CommandNode).
- * @returns the outcome text-bearing node, or null on timeout.
- */
-export function waitForCommand(
-  session: SessionFace,
-  chatOf: ChatOf,
-  match: (node: CommandNode) => boolean,
-  timeoutMs = 8000,
-  watch: (cb: () => void) => () => void,
-): Promise<{ kind: 'success' | 'error'; text?: string } | null> {
-  return new Promise(resolve => {
-    let settled = false
-    const settle = (value: { kind: 'success' | 'error'; text?: string } | null): void => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      unsubscribe()
-      resolve(value)
-    }
-    const check = (): void => {
-      const node = findCommand(chatOf(session), match)
-      if (node?.outcome !== null && node?.outcome !== undefined) {
-        settle({ kind: node.outcome.kind, text: node.outcome.text })
-      }
-    }
-    // The chat-update signal: the session face's `subscribe` does
-    // not fire when the chat snapshot changes (the chat moved to the
-    // `uiConversation` view), so the waiting caller passes a watch bound to
-    // that view.
-    const unsubscribe = watch(check)
-    const timer = setTimeout(() => settle(null), timeoutMs)
-    check()
-  })
-}
-
-/** The preview transport before registration and after unload. */
+/** The preview transport when the caller supplies none. */
 const UNAVAILABLE: PreviewCall = () =>
-  Promise.resolve({ kind: 'error', text: 'host query is unavailable' })
-
-/** The registered host call; the unavailable default until apply registers one. */
-let previewCall: PreviewCall = UNAVAILABLE
-
-/** Register the host preview call; null restores the unavailable default. */
-export function registerPreviewCall(call: PreviewCall | null): void {
-  previewCall = call ?? UNAVAILABLE
-}
-
-/** Resolve one target's impact through the host preview route. */
-function previewImpact(sessionId: string, seq: number): Promise<PreviewOutcome> {
-  return previewCall(sessionId, seq)
-}
+  Promise.resolve({ kind: 'error', code: 'internal', message: 'contract preview is unavailable' })
 
 /** Element factory helpers (kept local so no framework is involved). */
 function el(tag: string, className: string, text?: string): HTMLElement {
@@ -203,7 +124,13 @@ function el(tag: string, className: string, text?: string): HTMLElement {
   return node
 }
 
-function modeOption(label: string, hint: string, onClick: () => void): HTMLButtonElement {
+/** One mode entry, with its hint exposed so the modes step can update in place. */
+interface ModeOption {
+  readonly button: HTMLButtonElement
+  readonly hint: HTMLElement
+}
+
+function modeOption(label: string, hint: string, onClick: () => void): ModeOption {
   const button = document.createElement('button')
   button.type = 'button'
   button.className = CLASS.popoverOption
@@ -211,7 +138,7 @@ function modeOption(label: string, hint: string, onClick: () => void): HTMLButto
   const hintEl = el('span', CLASS.popoverOptionHint, hint)
   button.append(labelEl, hintEl)
   button.addEventListener('click', onClick)
-  return button
+  return { button, hint: hintEl }
 }
 
 /**
@@ -254,12 +181,12 @@ function moveFocusByKey(root: HTMLElement, event: KeyboardEvent): boolean {
 /** The narrowed popover identity (guarded before the mode flow). */
 interface DurablePopoverOptions {
   readonly session: SessionFace
-  readonly seq: number
-  readonly time: number
-  readonly preview: string
+  readonly target: RewindTarget
   readonly anchor: HTMLElement
   readonly t: Translate
-  readonly onRewind: (mode: 'chat' | 'both') => void
+  readonly onRewind: (mode: 'conversation' | 'both') => void
+  readonly checkpointingEnabled: boolean
+  readonly previewCall: PreviewCall
 }
 
 /**
@@ -268,7 +195,7 @@ interface DurablePopoverOptions {
  * probe again here would repeat the disk comparison.
  */
 function renderImpactStep(root: HTMLElement, opts: DurablePopoverOptions, back: () => void, recheck: () => void, cached?: PreviewOutcome): void {
-  const { session, seq, t } = opts
+  const { session, target, t } = opts
   const impact = el('div', CLASS.popoverImpact, t('popover.impact.loading'))
   const actions = el('div', CLASS.popoverActions)
   const backButton = document.createElement('button')
@@ -289,17 +216,22 @@ function renderImpactStep(root: HTMLElement, opts: DurablePopoverOptions, back: 
   recheck()
 
   void (async () => {
-    const outcome = cached ?? await previewImpact(session.sessionId, seq)
+    const outcome = cached ?? await opts.previewCall(session.sessionId, target)
     if (outcome === null) {
-      impact.textContent = t('popover.impact.failed', { message: 'preview request timed out' })
+      impact.textContent = t('popover.impact.failed', { message: t('popover.check.timeout') })
       return
     }
     if (outcome.kind === 'error') {
-      impact.textContent = t('popover.impact.failed', { message: outcome.text })
+      impact.textContent = t('popover.impact.failed', { message: t(contractErrorKey(outcome.code)) })
       return
     }
-    const restores = outcome.files.filter(file => file.action === 'restore').map(file => file.path)
-    const deletes = outcome.files.filter(file => file.action === 'delete').map(file => file.path)
+    const files = outcome.value.files
+    if (!files.available) {
+      impact.textContent = t('popover.impact.failed', { message: t(availabilityKey(files.reason)) })
+      return
+    }
+    const restores = files.changes.filter(file => file.action === 'restore').map(file => file.path)
+    const deletes = files.changes.filter(file => file.action === 'delete').map(file => file.path)
     if (restores.length === 0 && deletes.length === 0) {
       impact.textContent = t('popover.impact.none')
     } else {
@@ -307,7 +239,7 @@ function renderImpactStep(root: HTMLElement, opts: DurablePopoverOptions, back: 
         ...restores.map(path => t('popover.impact.restore', { path })),
         ...deletes.map(path => t('popover.impact.delete', { path })),
       ]
-      if (outcome.backupOff) {
+      if (!opts.checkpointingEnabled) {
         const list = document.createElement('div')
         list.textContent = lines.join('\n')
         impact.replaceChildren(list, el('div', CLASS.popoverNote, t('popover.backupDisabled')))
@@ -323,8 +255,11 @@ function renderImpactStep(root: HTMLElement, opts: DurablePopoverOptions, back: 
       closePopover()
       opts.onRewind('both')
     })
-  })().catch(() => {
-    impact.textContent = t('popover.impact.failed', { message: 'unexpected error' })
+  })().catch((error: unknown) => {
+    // The step still has to settle, but an unexpected fault is the only trace a
+    // report can carry — never swallow it.
+    rewindLog.error('preview', `impact step failed for ${target}`, error)
+    impact.textContent = t('popover.impact.failed', { message: t('error.internal') })
   }).finally(() => { recheck() })
 }
 
@@ -334,7 +269,7 @@ function renderImpactStep(root: HTMLElement, opts: DurablePopoverOptions, back: 
  * so the mode flow keeps its step-aware back/cancel behavior).
  */
 interface PopoverShell {
-  /** Re-check the anchor after a content render; CSS owns placement. */
+  /** Re-run the script placement after a content render. */
   readonly recheck: () => void
   /** Remove the popover and its listeners (closePopover also does this). */
   readonly dispose: () => void
@@ -343,30 +278,58 @@ interface PopoverShell {
 /**
  * Mount the popover chrome around `root`.
  *
- * Placement belongs to CSS Anchor Positioning: the trigger carries this
- * open's `anchor-name` and the panel names it in `position-anchor`, so the
- * browser keeps the panel tied to the trigger through scrolling, zooming,
- * resizing and content reflow. The shell only owns dismissal and the
- * anchor-name lifecycle.
+ * Placement is a script measurement of the trigger and the panel: the shell
+ * picks the preferred side once and follows the trigger on scroll and resize,
+ * keeping the panel's horizontal edge inside the window. The shell also owns
+ * dismissal.
  */
 function mountShell(root: HTMLElement, anchor: HTMLElement, onKeyDown: (event: KeyboardEvent) => void, placement: 'above' | 'below' = 'above'): PopoverShell {
-  if (placement === 'below') root.classList.add(CLASS.popoverBelow)
-  const anchorName = `--dsh-rewind-popover-${++anchorSequence}`
-  const previousAnchorName = anchor.style.getPropertyValue('anchor-name')
-  const previousPriority = anchor.style.getPropertyPriority('anchor-name')
-  const previousList = previousAnchorName.trim()
-  const ownAnchorName = previousList === '' || previousList === 'none'
-    ? anchorName
-    : `${previousList} ${anchorName}`
-  anchor.style.setProperty('anchor-name', ownAnchorName)
-  root.style.setProperty('position-anchor', anchorName)
-  const recheckPlacement = guardPlacement(root, anchor, placement)
+  const margin = 12
+  const gap = 4
+  const preferBelow = placement === 'below'
+  /** The side picked on open; scrolling must not flip the panel across the trigger. */
+  let side: 'above' | 'below' | null = null
 
-  /** Re-check the anchor after a content render; CSS owns placement. */
-  const recheck = (): void => {
+  /** Place the panel on the chosen side, keeping its horizontal edge in the window. */
+  const position = (): void => {
     if (!root.isConnected) return
-    if (!anchor.isConnected && popoverEl === root) closePopover()
-    recheckPlacement()
+    if (!anchor.isConnected) {
+      if (popoverEl === root) closePopover()
+      return
+    }
+    const trigger = anchor.getBoundingClientRect()
+    const height = root.offsetHeight
+    const width = root.offsetWidth
+    if (side === null) {
+      const fitsBelow = trigger.bottom + gap + height <= window.innerHeight
+      const fitsAbove = trigger.top - gap - height >= 0
+      side = preferBelow
+        ? (fitsBelow || !fitsAbove ? 'below' : 'above')
+        : (fitsAbove || !fitsBelow ? 'above' : 'below')
+    }
+    const top = side === 'below' ? trigger.bottom + gap : trigger.top - gap - height
+    const maxLeft = Math.max(margin, window.innerWidth - margin - width)
+    root.style.top = `${Math.round(top)}px`
+    root.style.left = `${Math.round(Math.min(Math.max(trigger.left, margin), maxLeft))}px`
+  }
+
+  let frame = 0
+  /** Coalesce scroll/resize/observer bursts into one position write per frame. */
+  const schedule = (): void => {
+    if (typeof requestAnimationFrame !== 'function') {
+      position()
+      return
+    }
+    if (frame !== 0) return
+    frame = requestAnimationFrame(() => {
+      frame = 0
+      position()
+    })
+  }
+  /** The panel's own list scrolls on its own; only page movement moves the trigger. */
+  const onScroll = (event: Event): void => {
+    if (event.target instanceof Node && root.contains(event.target)) return
+    schedule()
   }
 
   const onPointerDown = (event: PointerEvent): void => {
@@ -384,17 +347,22 @@ function mountShell(root: HTMLElement, anchor: HTMLElement, onKeyDown: (event: K
   }, 0)
 
   document.body.append(root)
-  recheck()
+  position()
+  const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => { schedule() })
+  observer?.observe(root)
+  window.addEventListener('scroll', onScroll, true)
+  window.addEventListener('resize', schedule)
 
   const dispose = (): void => {
     clearTimeout(deferred)
     document.removeEventListener('pointerdown', onPointerDown)
     document.removeEventListener('keydown', onKeyDown, true)
-    if (anchor.style.getPropertyValue('anchor-name') === ownAnchorName) {
-      anchor.style.setProperty('anchor-name', previousAnchorName, previousPriority)
-    }
+    window.removeEventListener('scroll', onScroll, true)
+    window.removeEventListener('resize', schedule)
+    observer?.disconnect()
+    if (frame !== 0) cancelAnimationFrame(frame)
   }
-  return { recheck, dispose }
+  return { recheck: position, dispose }
 }
 
 /**
@@ -454,68 +422,74 @@ function openRetractPopover(opts: PopoverOptions): void {
 /** Open the mode-selection popover anchored near the given anchor. */
 export function openPopover(opts: PopoverOptions): void {
   closePopover()
-  liveSessionId = opts.session.sessionId
   // Pending retract variant: a single-confirm dialog, no rewind modes.
   if (opts.retract !== undefined) {
+    if (opts.onRetract === undefined) return
+    liveSessionId = opts.session.sessionId
+    liveComposerFocus = opts.focusComposer ?? null
     openRetractPopover(opts)
     return
   }
-  const { session, seq, time, preview, anchor, t } = opts
+  const { session, target, preview, anchor, t } = opts
   const onRewind = opts.onRewind
-  if (seq === undefined || time === undefined || onRewind === undefined) return
+  if (target === undefined || onRewind === undefined) return
+  liveSessionId = opts.session.sessionId
+  liveComposerFocus = opts.focusComposer ?? null
   markOpen(anchor)
-  const durableOpts: DurablePopoverOptions = { session, seq, time, preview, anchor, t, onRewind }
+  const durableOpts: DurablePopoverOptions = {
+    session,
+    target,
+    anchor,
+    t,
+    onRewind,
+    checkpointingEnabled: opts.checkpointingEnabled !== false,
+    previewCall: opts.previewCall ?? UNAVAILABLE,
+  }
 
   const root = el('div', CLASS.popover)
   root.setAttribute('role', 'dialog')
   root.setAttribute('aria-label', t('popover.title'))
 
-  /** Availability of the "rewind conversation and files" mode, resolved from a preview. */
-  type BothState =
-    | { state: 'loading' }
-    | { state: 'hasChanges' }
-    | { state: 'noChanges' }
-    | { state: 'error'; message: string }
-  let bothState: BothState = { state: 'loading' }
+  /** The both entry's hint and enablement; the background probe settles it. */
+  let bothEntry: { hint: string; enabled: boolean } = { hint: t('popover.checking'), enabled: false }
   /** Impact outcome fetched at open; reused by the both-step. */
   let impactOutcome: PreviewOutcome = null
 
   /** Current step: Esc acts as cancel on the modes step, as back on impact. */
   let step: 'modes' | 'impact' = 'modes'
+  /** The panel's target line: the caller's text, or the withdrawal once preview answers. */
+  let targetText = preview
   /** Close if the anchor left the document; assigned once the shell mounts. */
   let recheck = (): void => {}
+  /** The mounted modes rows a settle rewrites in place (stale once on the impact step). */
+  let modes: { readonly target: HTMLElement; readonly both: ModeOption } | null = null
+
+  /** Write the current target text and probe state into the mounted modes rows. */
+  const paintModes = (): void => {
+    if (modes === null) return
+    modes.target.textContent = targetText.length > 0 ? targetText : t('popover.noText')
+    modes.both.hint.textContent = bothEntry.hint
+    modes.both.button.disabled = !bothEntry.enabled
+  }
 
   const renderModes = (): void => {
     step = 'modes'
-    const previewText = preview.length > 0 ? preview : t('popover.noText')
-    const children: HTMLElement[] = [
+    const target = el('div', CLASS.popoverTarget)
+    const chat = modeOption(t('popover.chat'), t('popover.chat.hint'), () => {
+      closePopover()
+      durableOpts.onRewind('conversation')
+    })
+    // The both entry carries the probe state and is never removed.
+    const both = modeOption(t('popover.both'), '', renderImpact)
+    both.hint.classList.add(CLASS.popoverOptionStatus)
+    modes = { target, both }
+    paintModes()
+    root.replaceChildren(
       el('div', CLASS.popoverTitle, t('popover.title')),
-      el('div', CLASS.popoverTarget, previewText),
-      modeOption(t('popover.chat'), t('popover.chat.hint'), () => {
-        closePopover()
-        durableOpts.onRewind('chat')
-      }),
-    ]
-    if (bothState.state === 'noChanges') {
-      // Claude Code shows the code-restore options only when the checkpoint has
-      // tracked file changes; a muted note keeps the layout stable.
-      children.push(el('div', CLASS.popoverImpact, t('popover.noChanges')))
-    } else if (bothState.state === 'error') {
-      // The preview failed (e.g. the target was shadowed by compaction): show
-      // the host's reason instead of hanging on "checking…" forever, and keep
-      // the both-mode entry hidden — it can never succeed for an unreachable
-      // target.
-      children.push(el('div', CLASS.popoverImpact, t('popover.impact.failed', { message: bothState.message })))
-    } else {
-      const option = modeOption(
-        t('popover.both'),
-        bothState.state === 'loading' ? t('popover.checking') : t('popover.both.hint'),
-        renderImpact,
-      )
-      if (bothState.state === 'loading') option.disabled = true
-      children.push(option)
-    }
-    root.replaceChildren(...children)
+      target,
+      chat.button,
+      both.button,
+    )
     focusFirst(root)
     recheck()
   }
@@ -543,60 +517,105 @@ export function openPopover(opts: PopoverOptions): void {
   recheck = shell.recheck
   popoverEl = root
   disposeOutside = shell.dispose
+  // renderModes ran detached, so focus the first action now that it can hold it.
+  focusFirst(root)
 
-  // Resolve "both" availability up front (Claude Code hides the code-restore
-  // options when no tracked file changes exist). EVERY settled probe resolves
-  // the modes step: success decides has/no changes, any failure (rejected
-  // admission, unmatched line, never-settled wait) becomes the error state that
-  // shows the reason and hides the entry — never a step stuck on "checking…".
+  // Resolve "both" availability up front: every settled probe lands in
+  // paintModes, so the DOM never changes and the row never stays on "checking…".
   void (async () => {
-    const outcome = await previewImpact(session.sessionId, seq)
+    const outcome = await durableOpts.previewCall(session.sessionId, target)
     impactOutcome = outcome
-    if (outcome !== null && outcome.kind === 'success') {
-      bothState = { state: outcome.files.length > 0 ? 'hasChanges' : 'noChanges' }
+    if (outcome?.kind === 'success') {
+      // The public button face may not know the target text; preview does.
+      if (targetText === '') targetText = outcome.value.withdraw.text
+      const files = outcome.value.files
+      if (!files.available) {
+        // Per-target ("no snapshot for this message"), never the current setting.
+        bothEntry = { hint: t(availabilityKey(files.reason)), enabled: false }
+      } else {
+        const changed = files.changes.length > 0
+        bothEntry = { hint: t(changed ? 'popover.both.hint' : 'popover.noChanges'), enabled: changed }
+      }
     } else {
-      // Surface the reason (host rejection — e.g. "no longer in the model
-      // context (shadowed by compaction)" — or a never-settled wait) instead
-      // of leaving the modes step stuck with a permanently disabled entry.
-      bothState = { state: 'error', message: outcome?.kind === 'error' ? outcome.text : 'preview request timed out' }
+      bothEntry = {
+        hint: outcome?.kind === 'error' ? t(contractErrorKey(outcome.code)) : t('popover.check.timeout'),
+        enabled: false,
+      }
     }
-    renderModes()
-  })().catch(() => {
-    bothState = { state: 'error', message: 'unexpected error' }
-    renderModes()
+    paintModes()
+  })().catch((error: unknown) => {
+    // An unexpected fault must settle the step AND leave a console trace.
+    rewindLog.error('preview', 'mode probe failed', error)
+    bothEntry = { hint: t('error.internal'), enabled: false }
+    paintModes()
   })
 }
 
-/** Options for the edit-and-resend dialog: the whisper of a composer, per message. */
+
+/* ---- Edit-and-resend dialog (fork addition) ----
+   Composed like the chat composer: one filled well, a quiet information line,
+   removable attachment thumbnails, the optional file rollback switch and a
+   round send. The dialog stays mounted while the host works: a send is an
+   authoring act, so a refusal (busy, changed head, contract error) must never
+   discard the text or the images the user produced. */
+
+/** One submit of the edit dialog. */
+export interface EditSubmission {
+  readonly text: string
+  readonly withFiles: boolean
+  /** Kept original images (read into Files) plus newly pasted or dropped images. */
+  readonly images: readonly File[]
+  /** Original refs whose bytes could not be read locally; restored through the host on send. */
+  readonly fallbackRefs: readonly MessageImageRef[]
+}
+
+/** Outcome of one edit send; `code` carries a stable contract failure. */
+export interface EditResult {
+  readonly ok: boolean
+  readonly code?: string
+}
+
+/** Options for the edit-and-resend dialog. */
 export interface EditPopoverOptions {
   readonly session: SessionFace
-  /** The target user message seq. */
-  readonly seq: number
-  /** The target message time, epoch ms. */
-  readonly time: number
-  /** The message text the textarea opens with (the row's joined Copy text). */
+  /** The target message: its log seq, or its durable message id. */
+  readonly target: RewindTarget
+  /** The message text the textarea opens with. */
   readonly preview: string
+  /** The target message time, epoch ms, when the caller knows it. */
+  readonly time?: number
   /** The pencil button the dialog is positioned against. */
   readonly anchor: HTMLElement
-  /** Preferred side of the anchor; defaults to below (the row sits above the composer). */
+  /** Preferred side of the anchor; defaults to below. */
   readonly placement?: 'above' | 'below'
   readonly t: Translate
+  /** Preview transport (v1 contract): file impact, attachments and withdrawn text. */
+  readonly previewCall: PreviewCall
+  /** Number of messages after the target that the send will withdraw (0 hides the line). */
+  readonly withdrawnMessages?: number
+  /** Return the keyboard to this session's composer when the dialog closes. */
+  readonly focusComposer?: (sessionId: string) => void
   /**
-   * Withdraw from `seq` and send `text` (restoring files too when `withFiles`),
-   * carrying the images pasted into / dropped on the dialog (`images` is empty
-   * when none were attached). Resolves true once the edit went out; false keeps
-   * the dialog open, text and images alike, so nothing the user produced is lost.
+   * Withdraw from `target` and send the edited text/images (restoring files too
+   * when `withFiles`). Resolves `{ ok: true }` once the edit went out; any other
+   * outcome keeps the dialog open with text and images intact.
    */
-  readonly onEdit: (text: string, withFiles: boolean, images: readonly File[]) => Promise<boolean>
+  readonly onEdit: (submission: EditSubmission) => Promise<EditResult>
 }
 
 /**
- * The harness's image intake whitelist, mirrored from the composer's
- * `IMAGE_MEDIA_EXTENSION` map: only these types are accepted by the upload the
- * dialog's attachments go through, so everything else is ignored before it can
- * fail inside the host.
+ * The harness's image intake whitelist, mirrored from the composer's intake
+ * map: only these types are accepted by the upload the dialog's attachments go
+ * through, so everything else is ignored before it can fail inside the host.
  */
 const EDIT_IMAGE_TYPES: ReadonlySet<string> = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+
+const EDIT_MEDIA_EXTENSION: Record<string, string> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+}
 
 /** The restore glyph: a turn-back arrow, the same idea as the row's rewind action. */
 const RESTORE_GLYPH = '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">'
@@ -628,25 +647,33 @@ const CLOSE_GLYPH = '<svg width="12" height="12" viewBox="0 0 12 12" fill="none"
   + '<path d="M3 3l6 6M9 3l-6 6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" /></svg>'
 
 /** Greedy autosize between the panel's two height bounds. */
-function autosize(input: HTMLTextAreaElement): void {
+function autosizeEdit(input: HTMLTextAreaElement): void {
   input.style.height = 'auto'
   input.style.height = `${Math.min(240, Math.max(84, input.scrollHeight))}px`
 }
 
+interface EditAttachment {
+  /** The File handed to the host intake; null for an original whose bytes could not be read. */
+  readonly file: File | null
+  /** The durable reference, present for original images only. */
+  readonly ref?: MessageImageRef
+  readonly url: string
+  readonly name: string
+}
+
 /**
- * Open the edit-and-resend dialog: one textarea holding the target message, the
- * same two file scopes the rewind popover offers, and a primary that withdraws
- * every later turn and sends the edited text.
- *
- * The dialog stays mounted while the host works (the button reads as sending and
- * the fields lock): an edit is an authoring act, so a failure must never throw
- * away what the user typed.
+ * Open the edit-and-resend dialog: one textarea holding the target message, its
+ * original images as removable thumbnails (new pasted/dropped images join the
+ * same rail), the optional file rollback switch and a primary that withdraws
+ * every later turn and sends the edited content.
  */
 export function openEditPopover(opts: EditPopoverOptions): void {
   closePopover()
-  const { session, seq, anchor, t, preview } = opts
+  const { session, target, anchor, t, preview } = opts
   markOpen(anchor)
+  popoverEl = null
   liveSessionId = session.sessionId
+  liveComposerFocus = opts.focusComposer ?? null
 
   const root = el('div', `${CLASS.popover} ${CLASS.edit}`)
   root.setAttribute('role', 'dialog')
@@ -659,24 +686,27 @@ export function openEditPopover(opts: EditPopoverOptions): void {
   close.setAttribute('aria-label', t('popover.cancel'))
   close.innerHTML = CLOSE_GLYPH
   close.addEventListener('click', () => closePopover())
-  // The message's own clock reads as context, the way a quoted reply carries it;
-  // it also tells a user editing an older row which one they opened.
-  const clock = new Date(opts.time).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
   const mark = el('span', CLASS.editMark)
   mark.innerHTML = MARK_GLYPH
-  header.append(
-    mark,
-    el('div', CLASS.popoverTitle, t('edit.title')),
-    el('span', CLASS.editTime, clock),
-    close,
-  )
+  header.append(mark, el('div', CLASS.popoverTitle, t('edit.title')))
+  if (typeof opts.time === 'number') {
+    const clock = new Date(opts.time).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
+    header.append(el('span', CLASS.editTime, clock))
+  }
+  header.append(close)
 
   const hint = el('div', CLASS.editNote)
   hint.innerHTML = INFO_GLYPH
   hint.append(el('span', '', t('edit.hint')))
 
-  // The field: one filled well holding the composer text, so the caret has a
-  // surface without the panel wearing a border anywhere.
+  // Withdrawal impact: "N messages after this one will also be withdrawn".
+  const impactLine = el('div', CLASS.editNote)
+  impactLine.hidden = true
+  if ((opts.withdrawnMessages ?? 0) > 0) {
+    impactLine.textContent = t('edit.impact.messages', { count: opts.withdrawnMessages })
+    impactLine.hidden = false
+  }
+
   const field = el('div', CLASS.editField)
   const input = document.createElement('textarea')
   input.className = CLASS.editInput
@@ -684,45 +714,55 @@ export function openEditPopover(opts: EditPopoverOptions): void {
   input.rows = 3
   input.spellcheck = false
   input.setAttribute('aria-label', t('edit.title'))
-  input.addEventListener('input', () => autosize(input))
+  input.addEventListener('input', () => autosizeEdit(input))
   field.append(input)
 
-  // Pasted or dropped images: held by the dialog until the send lands, so a
-  // refused send never loses what the user attached. Thumbnails use object
-  // URLs, revoked on removal and when the dialog closes.
-  const images: File[] = []
-  const imageUrls: string[] = []
+  // Attachments: original images of the edited message plus anything pasted or
+  // dropped into the dialog, all removable. Object URLs are revoked on removal
+  // and when the dialog closes.
+  const attachments: EditAttachment[] = []
   const attach = el('div', CLASS.editAttach)
   const attachHint = el('span', CLASS.editAttachHint, t('edit.attach.hint'))
   attach.append(attachHint)
 
-  /** Rebuild the thumbnail row, or the quiet hint when nothing is attached. */
+  const makeObjectUrl = (file: File): string => {
+    try {
+      return typeof URL.createObjectURL === 'function' ? URL.createObjectURL(file) : ''
+    } catch {
+      return ''
+    }
+  }
+
   const renderAttach = (): void => {
-    if (images.length === 0) {
+    if (attachments.length === 0) {
       attach.replaceChildren(attachHint)
       return
     }
-    attach.replaceChildren(...images.map((file, index) => {
+    attach.replaceChildren(...attachments.map((item, index) => {
       const chip = el('div', CLASS.editChip)
-      const url = imageUrls[index] ?? ''
-      if (url !== '') {
+      chip.title = item.name
+      if (item.url !== '') {
         const thumb = document.createElement('img')
         thumb.className = CLASS.editChipThumb
-        thumb.src = url
-        thumb.alt = file.name
+        thumb.src = item.url
+        thumb.alt = item.name
         chip.append(thumb)
+      } else if (item.file === null) {
+        // An original whose bytes could not be read locally still travels: the
+        // host restores it from its durable reference on send.
+        chip.append(el('span', CLASS.editAttachHint, 'IMG'))
       }
       const remove = document.createElement('button')
       remove.type = 'button'
       remove.className = CLASS.editChipRemove
       remove.setAttribute('aria-label', t('edit.attach.remove'))
-      remove.title = file.name
+      remove.title = item.name
       remove.innerHTML = CLOSE_GLYPH
       remove.addEventListener('click', () => {
-        const url = imageUrls[index]
-        if (url !== undefined && url !== '') URL.revokeObjectURL(url)
-        images.splice(index, 1)
-        imageUrls.splice(index, 1)
+        if (item.url !== '') {
+          try { URL.revokeObjectURL(item.url) } catch { /* already revoked */ }
+        }
+        attachments.splice(index, 1)
         renderAttach()
       })
       chip.append(remove)
@@ -730,14 +770,13 @@ export function openEditPopover(opts: EditPopoverOptions): void {
     }))
   }
 
-  /** Admit image files; anything outside the host's intake is ignored. */
+  /** Admit new image files; anything outside the host's intake is ignored. */
   const addImages = (picked: Iterable<File>): void => {
     if (sending) return
     let added = 0
     for (const file of picked) {
       if (!EDIT_IMAGE_TYPES.has(file.type)) continue
-      images.push(file)
-      imageUrls.push(typeof URL.createObjectURL === 'function' ? URL.createObjectURL(file) : '')
+      attachments.push({ file, url: makeObjectUrl(file), name: file.name })
       added += 1
     }
     if (added > 0) {
@@ -769,10 +808,8 @@ export function openEditPopover(opts: EditPopoverOptions): void {
   fileSwitch.setAttribute('aria-label', t('edit.files.toggle'))
   fileSwitch.hidden = true
   fileSwitch.innerHTML = RESTORE_GLYPH
-  const fileSwitchLabel = document.createElement('span')
-  fileSwitchLabel.textContent = t('edit.scope.both')
-  const fileSwitchCount = document.createElement('span')
-  fileSwitchCount.className = CLASS.editSwitchCount
+  const fileSwitchLabel = el('span', '', t('edit.scope.both'))
+  const fileSwitchCount = el('span', CLASS.editSwitchCount)
   fileSwitch.append(fileSwitchLabel, fileSwitchCount)
   fileSwitch.addEventListener('click', () => {
     withFiles = !withFiles
@@ -792,8 +829,6 @@ export function openEditPopover(opts: EditPopoverOptions): void {
   const error = el('div', CLASS.editError)
   error.hidden = true
 
-  // Footer: the chat-composer shape — a quiet cancel, then the send itself as a
-  // round primary the eye lands on.
   const bar = el('div', CLASS.editBar)
   const cancel = document.createElement('button')
   cancel.type = 'button'
@@ -835,19 +870,19 @@ export function openEditPopover(opts: EditPopoverOptions): void {
     addImages(transfer.files)
   })
 
-  root.append(header, hint, field, attach, files, error, bar)
-
+  root.append(header, hint, impactLine, field, attach, files, error, bar)
 
   /** Lock or unlock the dialog while one submit is in flight. */
-  const busy = (sending: boolean): void => {
-    input.readOnly = sending
-    close.disabled = sending
-    cancel.disabled = sending
-    fileSwitch.disabled = sending
-    submit.disabled = sending
-    for (const remove of attach.querySelectorAll<HTMLButtonElement>('.' + CLASS.editChipRemove)) remove.disabled = sending
-    submit.setAttribute('aria-busy', String(sending))
-    submit.setAttribute('aria-label', sending ? t('edit.sending') : t('edit.submit'))
+  let sending = false
+  const busy = (sendingNow: boolean): void => {
+    input.readOnly = sendingNow
+    close.disabled = sendingNow
+    cancel.disabled = sendingNow
+    fileSwitch.disabled = sendingNow
+    submit.disabled = sendingNow
+    for (const remove of attach.querySelectorAll<HTMLButtonElement>('.' + CLASS.editChipRemove)) remove.disabled = sendingNow
+    submit.setAttribute('aria-busy', String(sendingNow))
+    submit.setAttribute('aria-label', sendingNow ? t('edit.sending') : t('edit.submit'))
   }
 
   /** Surface one refusal above the footer without closing the dialog. */
@@ -856,7 +891,6 @@ export function openEditPopover(opts: EditPopoverOptions): void {
     error.hidden = false
   }
 
-  let sending = false
   const doSubmit = (): void => {
     if (sending) return
     const text = input.value.trim()
@@ -868,14 +902,16 @@ export function openEditPopover(opts: EditPopoverOptions): void {
     error.hidden = true
     sending = true
     busy(true)
-    void opts.onEdit(text, withFiles, images.slice()).then(sent => {
-      if (sent) {
+    const images = attachments.flatMap(item => item.file === null ? [] : [item.file])
+    const fallbackRefs = attachments.flatMap(item => item.file === null && item.ref !== undefined ? [item.ref] : [])
+    void opts.onEdit({ text, withFiles, images, fallbackRefs }).then(result => {
+      if (result.ok) {
         closePopover()
         return
       }
       sending = false
       busy(false)
-      refuse(t('edit.sendFailed'))
+      refuse(result.code === 'changed' || result.code === 'head-changed' ? t('edit.conflict.changed') : t('edit.sendFailed'))
     }).catch(() => {
       sending = false
       busy(false)
@@ -906,45 +942,79 @@ export function openEditPopover(opts: EditPopoverOptions): void {
   // thumbnails' object URLs with it.
   disposeOutside = () => {
     shell.dispose()
-    for (const url of imageUrls) {
-      if (url !== '') URL.revokeObjectURL(url)
+    for (const item of attachments) {
+      if (item.url !== '') {
+        try { URL.revokeObjectURL(item.url) } catch { /* already revoked */ }
+      }
     }
-    imageUrls.length = 0
+    attachments.length = 0
   }
   input.focus()
   input.setSelectionRange(input.value.length, input.value.length)
-  autosize(input)
+  autosizeEdit(input)
 
-  // Resolve the file scope from the same host preview the rewind popover uses.
+  // Resolve the v1 preview: file impact + the target's original images.
   void (async () => {
-    const outcome = await previewImpact(session.sessionId, seq)
+    const outcome = await opts.previewCall(session.sessionId, target)
     if (!root.isConnected) return
     if (outcome === null) {
       filesSummaryText.textContent = t('edit.files.failed', { message: 'preview request timed out' })
       return
     }
     if (outcome.kind === 'error') {
-      filesSummaryText.textContent = t('edit.files.failed', { message: outcome.text })
+      filesSummaryText.textContent = t('edit.files.failed', { message: outcome.message })
       return
     }
-    if (outcome.files.length === 0) {
+    const value = outcome.value
+    // Seed the text from the host's withdrawn text when the caller had none.
+    if (input.value.trim() === '' && value.withdraw.text !== '') {
+      input.value = value.withdraw.text
+      autosizeEdit(input)
+    }
+    if (opts.withdrawnMessages === undefined && value.headSeq > 0) {
+      impactLine.hidden = true
+    }
+    // Original images of the target become removable thumbnails; unreadable
+    // but complete refs still travel through the host fallback on send.
+    const refs = imageRefsOf(value.withdraw.attachments as readonly ImageBlockLike[])
+    for (const [index, ref] of refs.entries()) {
+      const extension = EDIT_MEDIA_EXTENSION[ref.mediaType]
+      let file: File | null = null
+      if (extension !== undefined && typeof ref.bytes === 'number' && typeof ref.width === 'number' && typeof ref.height === 'number') {
+        try {
+          const read = await session.readAttachment(ref as never)
+          if (read.ok) {
+            const bytes = read.value.data as Uint8Array<ArrayBuffer>
+            file = new File([bytes], ref.name ?? `image-${index + 1}.${extension}`, { type: ref.mediaType })
+          }
+        } catch (cause) {
+          rewindLog.warn('edit', `original image ${ref.attachmentId} could not be previewed`, cause)
+        }
+      }
+      if (!root.isConnected) return
+      attachments.push({ file, ref, url: file === null ? '' : makeObjectUrl(file), name: ref.name ?? `image-${index + 1}` })
+      renderAttach()
+    }
+    // File impact from the same preview.
+    const changes = value.files.available ? value.files.changes : []
+    if (changes.length === 0) {
       filesSummaryText.textContent = t('edit.files.none')
       return
     }
-    filesSummaryText.textContent = t('edit.files.count', { count: outcome.files.length })
-    fileList.replaceChildren(...outcome.files.map((file) => {
+    filesSummaryText.textContent = t('edit.files.count', { count: changes.length })
+    fileList.replaceChildren(...changes.map((change) => {
       const row = el('li', '')
       row.append(
-        el('span', CLASS.editFilePath, file.path),
-        el('span', CLASS.editFileTag, file.action === 'restore' ? t('edit.tag.restore') : t('edit.tag.delete')),
+        el('span', CLASS.editFilePath, change.path),
+        el('span', CLASS.editFileTag, change.action === 'restore' ? t('edit.tag.restore') : t('edit.tag.delete')),
       )
       return row
     }))
     files.append(fileList)
-    if (outcome.backupOff) files.append(el('div', CLASS.popoverNote, t('popover.backupDisabled')))
     fileSwitch.hidden = false
-    fileSwitchCount.textContent = String(outcome.files.length)
-  })().catch(() => {
+    fileSwitchCount.textContent = String(changes.length)
+  })().catch((cause: unknown) => {
+    rewindLog.warn('edit', 'edit preview failed', cause)
     if (root.isConnected) filesSummaryText.textContent = t('edit.files.failed', { message: 'unexpected error' })
   })
 }

@@ -14,7 +14,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { SessionFace } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { PreviewOutcome } from '../src/client/host-api.ts'
-import { closePopover, openEditPopover, openPopover, registerComposerFocuser, registerPreviewCall, type PopoverOptions } from '../src/client/popover.ts'
+import { closePopover, openEditPopover, openPopover, type PopoverOptions } from '../src/client/popover.ts'
 import { CLASS } from '../src/client/styles.ts'
 
 /** A session face with the two reads `openPopover` needs at this level. */
@@ -31,17 +31,27 @@ const t = ((key: string, params?: Record<string, unknown>) =>
   params === undefined ? key : `${key}:${String(params['path'] ?? params['message'] ?? params['preview'])}`) as unknown as PopoverOptions['t']
 
 /** Open the durable popover; `preview`, when given, answers the host query. */
-function open(preview?: () => Promise<PreviewOutcome>): void {
-  if (preview !== undefined) registerPreviewCall(() => preview())
+function open(
+  preview?: () => Promise<PreviewOutcome>,
+  checkpointingEnabled = true,
+  focusComposer?: (sessionId: string) => void,
+): void {
   openPopover({
     session: fakeSession(),
-    seq: 5,
-    time: 0,
+    target: 5,
     preview: 'hello',
     anchor: document.body,
     t,
+    checkpointingEnabled,
+    ...(preview === undefined ? {} : { previewCall: () => preview() }),
+    ...(focusComposer === undefined ? {} : { focusComposer }),
     onRewind: () => {},
   })
+}
+
+/** A successful preview value with one file diff and no skipped paths. */
+function previewValue(changes: readonly { path: string; action: 'restore' | 'delete' }[] = []) {
+  return { headSeq: 11, withdraw: { text: 'hello', attachments: [] }, files: { available: true as const, changes, skipped: [] } }
 }
 
 /** Flush the microtask chain of the background impact probe. */
@@ -56,41 +66,76 @@ function optionHints(): (string | null | undefined)[] {
   return [...document.querySelectorAll(`.${CLASS.popoverOptionHint}`)].map(node => node.textContent)
 }
 
+/** The "both" row's hint and disabled flag (both undefined when the row is gone). */
+function bothEntry(): { hint: string | null | undefined; disabled: boolean | undefined } {
+  const button = [...document.querySelectorAll<HTMLButtonElement>(`.${CLASS.popoverOption}`)][1]
+  return {
+    hint: button?.querySelector(`.${CLASS.popoverOptionHint}`)?.textContent,
+    disabled: button?.disabled,
+  }
+}
+
 afterEach(() => {
   closePopover()
-  registerPreviewCall(null)
   document.body.innerHTML = ''
   vi.restoreAllMocks()
 })
 
 describe('openPopover (a failed impact probe settles the modes step)', () => {
-  it('shows the host reason when the preview request fails', async () => {
-    open(async () => ({ kind: 'error', text: 'owned by subagent routing' }))
+  it('keeps the both entry, disabled, with the host reason as its hint', async () => {
+    open(async () => ({ kind: 'error', code: 'target-missing', message: 'owned by subagent routing' }))
     await settle()
-    expect(document.querySelector(`.${CLASS.popoverImpact}`)?.textContent)
-      .toContain('owned by subagent routing')
-    // The step resolved: the code-restore entry is hidden, not left "checking…".
-    expect(optionHints()).not.toContain('popover.checking')
+    expect(bothEntry()).toMatchObject({ disabled: true, hint: 'error.internal' })
+    // The modes step is text-only: no impact note box is swapped in.
+    expect(document.querySelector(`.${CLASS.popoverImpact}`)).toBeNull()
   })
 
   it('keeps the pending entry disabled while the probe is still in flight', () => {
     open(() => new Promise(() => {}))
     expect(optionHints()).toContain('popover.checking')
+    expect(bothEntry().disabled).toBe(true)
   })
 
   it('settles with the unavailable default when no preview call is registered', async () => {
     open()
     await settle()
-    expect(document.querySelector(`.${CLASS.popoverImpact}`)?.textContent)
-      .toContain('host query is unavailable')
-    expect(optionHints()).not.toContain('popover.checking')
+    expect(bothEntry()).toMatchObject({ disabled: true, hint: 'error.internal' })
+  })
+
+  it('reports an unexpected probe fault and still settles the modes step', async () => {
+    const error = vi.spyOn(console, 'error').mockReturnValue(undefined)
+    open(() => { throw new Error('probe boom') })
+    await settle()
+    const ours = error.mock.calls.filter(call => call[0] === '[dsh-rewind:preview]')
+    expect(ours).toHaveLength(1)
+    expect((ours[0]?.[2] as Error).message).toBe('probe boom')
+    expect(bothEntry()).toMatchObject({ disabled: true, hint: 'error.internal' })
+  })
+
+  it('settles in place: the row and its hint are the same nodes before and after', async () => {
+    let settleProbe!: (outcome: PreviewOutcome) => void
+    open(() => new Promise(resolve => { settleProbe = resolve }))
+    const before = document.querySelector(`.${CLASS.popoverOptionStatus}`)
+    const beforeButton = document.querySelectorAll<HTMLButtonElement>(`.${CLASS.popoverOption}`)[1]
+    expect(before?.textContent).toBe('popover.checking')
+
+    settleProbe({ kind: 'success', value: previewValue([]) })
+    await settle()
+
+    // Same nodes, new text: a replace would resize or repaint the whole panel.
+    expect(document.querySelector(`.${CLASS.popoverOptionStatus}`)).toBe(before)
+    expect(document.querySelectorAll<HTMLButtonElement>(`.${CLASS.popoverOption}`)[1]).toBe(beforeButton)
+    expect(bothEntry()).toMatchObject({ disabled: true, hint: 'popover.noChanges' })
   })
 })
 
 describe('openPopover (the impact step reports checkpointing-off)', () => {
   /** Open, settle a successful preview, then enter the both-mode impact step. */
-  async function impactText(files: readonly { path: string; action: 'restore' | 'delete' }[], backupOff: boolean): Promise<string> {
-    open(async () => ({ kind: 'success', files, backupOff }))
+  async function impactText(
+    changes: readonly { path: string; action: 'restore' | 'delete' }[],
+    checkpointingEnabled: boolean,
+  ): Promise<string> {
+    open(async () => ({ kind: 'success', value: previewValue(changes) }), checkpointingEnabled)
     await settle()
     const both = [...document.querySelectorAll<HTMLButtonElement>('button')]
       .find(button => button.textContent?.includes('popover.both'))
@@ -99,8 +144,8 @@ describe('openPopover (the impact step reports checkpointing-off)', () => {
     return document.querySelector(`.${CLASS.popoverImpact}`)?.textContent ?? ''
   }
 
-  it('appends the note when the host reports backupOff', async () => {
-    const impact = await impactText([{ path: '/a', action: 'restore' }], true)
+  it('appends the note while file snapshots are off', async () => {
+    const impact = await impactText([{ path: '/a', action: 'restore' }], false)
     expect(impact).toContain('popover.impact.restore:/a')
     expect(impact).toContain('popover.backupDisabled')
     const note = document.querySelector(`.${CLASS.popoverNote}`)
@@ -108,49 +153,43 @@ describe('openPopover (the impact step reports checkpointing-off)', () => {
     expect(note?.closest(`.${CLASS.popoverImpact}`)).not.toBeNull()
   })
 
-  it('omits the note when the host does not report it', async () => {
-    const impact = await impactText([{ path: '/a', action: 'restore' }], false)
+  it('omits the note while file snapshots are on', async () => {
+    const impact = await impactText([{ path: '/a', action: 'restore' }], true)
     expect(impact).toContain('popover.impact.restore:/a')
     expect(impact).not.toContain('popover.backupDisabled')
     expect(document.querySelector(`.${CLASS.popoverNote}`)).toBeNull()
   })
+
+  it('keeps the both entry disabled with the availability reason as its hint', async () => {
+    open(async () => ({
+      kind: 'success',
+      value: {
+        headSeq: 11,
+        withdraw: { text: 'hello', attachments: [] },
+        files: { available: false, reason: 'no-checkpoint' },
+      },
+    }))
+    await settle()
+    expect(bothEntry()).toMatchObject({ disabled: true, hint: 'files.unavailable.no-checkpoint' })
+  })
 })
 
-describe('openPopover (CSS anchor placement)', () => {
-  it('names the trigger and the panel', () => {
-    const anchor = document.createElement('button')
-    document.body.append(anchor)
-    const setAnchorName = vi.spyOn(anchor.style, 'setProperty')
+describe('openPopover (target text fallback)', () => {
+  it('fills the target line from the withdrawal when the caller gave none', async () => {
     openPopover({
       session: fakeSession(),
-      seq: 5,
-      time: 0,
-      preview: 'hello',
-      anchor,
+      target: 5,
+      preview: '',
+      anchor: document.body,
       t,
+      previewCall: (): Promise<PreviewOutcome> => Promise.resolve({
+        kind: 'success',
+        value: { ...previewValue(), withdraw: { text: 'withdrawn text', attachments: [] } },
+      }),
       onRewind: () => {},
     })
-    const generated = setAnchorName.mock.calls
-      .find(([property]) => property === 'anchor-name')?.[1]
-    expect(generated).toMatch(/^--dsh-rewind-popover-/)
-    const panel = document.querySelector<HTMLElement>(`.${CLASS.popover}`)
-    expect(panel?.style.getPropertyValue('position-anchor')).toBe(generated)
-  })
-
-  it('marks a below-side placement', () => {
-    const anchor = document.createElement('button')
-    document.body.append(anchor)
-    openPopover({
-      session: fakeSession(),
-      seq: 5,
-      time: 0,
-      preview: 'hello',
-      anchor,
-      placement: 'below',
-      t,
-      onRewind: () => {},
-    })
-    expect(document.querySelector(`.${CLASS.popover}`)?.classList.contains(CLASS.popoverBelow)).toBe(true)
+    await settle()
+    expect(document.querySelector(`.${CLASS.popoverTarget}`)?.textContent).toBe('withdrawn text')
   })
 })
 
@@ -246,14 +285,27 @@ describe('closePopover (the unload teardown)', () => {
 
   it('hands the keyboard back to the composer it took it from', async () => {
     const focus = vi.fn()
-    registerComposerFocuser(focus)
-    open()
+    open(undefined, true, focus)
     await settle()
     await nextTick()
     expect(focus).not.toHaveBeenCalled()
     closePopover()
     expect(focus).toHaveBeenCalledTimes(1)
     expect(focus).toHaveBeenCalledWith('s1')
+  })
+
+  it('does not retain the previous popover focuser', async () => {
+    const first = vi.fn()
+    const second = vi.fn()
+    open(undefined, true, first)
+    await settle()
+    await nextTick()
+    open(undefined, true, second)
+    await settle()
+    await nextTick()
+    closePopover()
+    expect(first).toHaveBeenCalledTimes(1)
+    expect(second).toHaveBeenCalledTimes(1)
   })
 
   it('is safe with nothing open and does not throw on a repeat call', () => {
@@ -263,26 +315,56 @@ describe('closePopover (the unload teardown)', () => {
   })
 })
 
-describe('openEditPopover (edit and resend)', () => {
-  type EditCall = (text: string, withFiles: boolean, images: readonly File[]) => Promise<boolean>
+describe('openEditPopover (edit and resend, fork addition)', () => {
+  type EditOptions = Parameters<typeof openEditPopover>[0]
+  type EditCall = EditOptions['onEdit']
 
-  /** Open the dialog; the host answer defaults to "sent". */
-  function openEditDialog(onEdit: EditCall = () => Promise.resolve(true), preview?: () => Promise<PreviewOutcome>): EditCall {
-    if (preview !== undefined) registerPreviewCall(() => preview())
-    openEditPopover({ session: fakeSession(), seq: 5, time: 0, preview: 'hello there', anchor: document.body, t, onEdit })
+  /** A successful v1 preview value with no files or attachments by default. */
+  function previewValue(over: { files?: unknown; attachments?: unknown[]; headSeq?: number } = {}): PreviewOutcome {
+    return {
+      kind: 'success',
+      value: {
+        headSeq: over.headSeq ?? 7,
+        withdraw: { text: 'hello there', attachments: over.attachments ?? [] },
+        files: over.files ?? { available: true, changes: [], skipped: [] },
+      },
+    } as PreviewOutcome
+  }
+
+  /** A session face that can read durable image refs when asked. */
+  function editSession(): SessionFace {
+    return {
+      sessionId: 's1',
+      subscribe: vi.fn(() => () => {}),
+      getSnapshot: vi.fn(() => ({ subagent: null })),
+      readAttachment: vi.fn(async () => ({ ok: true as const, value: { data: new Uint8Array([1, 2, 3]) } })),
+    } as unknown as SessionFace
+  }
+
+  function openEditDialog(
+    onEdit: EditCall = () => Promise.resolve({ ok: true }),
+    preview: PreviewOutcome = previewValue(),
+    extra: Partial<EditOptions> = {},
+  ): EditCall {
+    openEditPopover({
+      session: editSession(),
+      target: 5,
+      preview: 'hello there',
+      anchor: document.body,
+      t,
+      previewCall: () => Promise.resolve(preview),
+      onEdit,
+      ...extra,
+    })
     return onEdit
   }
 
   const field = (): HTMLTextAreaElement => document.querySelector<HTMLTextAreaElement>('.' + CLASS.editInput)!
-  const fileSwitch = (): HTMLButtonElement => document.querySelector<HTMLButtonElement>('.' + CLASS.editSwitch)!
-  const primary = (): HTMLButtonElement => document.querySelector<HTMLButtonElement>('.' + CLASS.popoverPrimary)!
   const chips = (): NodeListOf<HTMLElement> => document.querySelectorAll<HTMLElement>('.' + CLASS.editChip)
 
-  /** A clipboard image the harness's intake whitelist accepts. */
   const imageFile = (name = 'shot.png', type = 'image/png'): File =>
     new File([new Uint8Array([1, 2, 3])], name, { type })
 
-  /** Dispatch a paste carrying `files` (jsdom has no ClipboardEvent payload). */
   function pasteFiles(files: File[]): Event {
     const event = new Event('paste', { bubbles: true, cancelable: true })
     Object.defineProperty(event, 'clipboardData', { value: { files } })
@@ -290,7 +372,6 @@ describe('openEditPopover (edit and resend)', () => {
     return event
   }
 
-  /** Dispatch a drop carrying `files` on the dialog root. */
   function dropFiles(files: File[]): Event {
     const event = new Event('drop', { bubbles: true, cancelable: true })
     Object.defineProperty(event, 'dataTransfer', { value: { files } })
@@ -298,98 +379,56 @@ describe('openEditPopover (edit and resend)', () => {
     return event
   }
 
-  it('opens with the message text and hides the file switch when nothing is restorable', async () => {
-    openEditDialog(undefined, async () => ({ kind: 'success', files: [], backupOff: false }))
+  it('opens with the message text, the impact line and the file switch hidden when nothing is restorable', async () => {
+    openEditDialog(undefined, previewValue(), { withdrawnMessages: 3 })
     expect(field().value).toBe('hello there')
-    expect(fileSwitch().hidden).toBe(true)
+    expect(document.body.textContent).toContain('edit.impact.messages')
     await settle()
     expect(document.querySelector('.' + CLASS.editFiles)?.textContent).toContain('edit.files.none')
-    expect(fileSwitch().hidden).toBe(true)
+    expect(document.querySelector<HTMLButtonElement>('.' + CLASS.editSwitch)?.hidden).toBe(true)
   })
 
-  it('reveals the file switch and lists the impact when the preview reports changes', async () => {
-    openEditDialog(undefined, async () => ({
-      kind: 'success',
-      files: [{ path: 'a.ts', action: 'restore' }, { path: 'b.ts', action: 'delete' }],
-      backupOff: false,
+  it('lists the v1 file impact, sends the switch state and closes once it lands', async () => {
+    const onEdit = vi.fn((_s: Parameters<EditCall>[0]) => Promise.resolve({ ok: true }))
+    openEditDialog(onEdit, previewValue({
+      files: { available: true, changes: [{ path: 'a.ts', action: 'restore' }, { path: 'b.ts', action: 'delete' }], skipped: [] },
     }))
     await settle()
-    expect(fileSwitch().hidden).toBe(false)
-    expect(fileSwitch().getAttribute('aria-checked')).toBe('false')
-    expect(document.querySelector('.' + CLASS.editFiles)?.textContent).toContain('edit.files.count')
+    const fileSwitch = document.querySelector<HTMLButtonElement>('.' + CLASS.editSwitch)!
+    expect(fileSwitch.hidden).toBe(false)
     expect(document.querySelector('.' + CLASS.editFileList)?.textContent).toContain('a.ts')
-  })
-
-  it('sends the edited text with the switch state and closes once it lands', async () => {
-    const onEdit = vi.fn((_text: string, _withFiles: boolean, _images: readonly File[]): Promise<boolean> => Promise.resolve(true))
-    openEditDialog(onEdit, async () => ({
-      kind: 'success',
-      files: [{ path: 'a.ts', action: 'restore' }],
-      backupOff: false,
-    }))
-    await settle()
     field().value = 'edited text'
-    fileSwitch().click()
-    expect(fileSwitch().getAttribute('aria-checked')).toBe('true')
-    primary().click()
+    fileSwitch.click()
+    document.querySelector<HTMLButtonElement>('.' + CLASS.popoverPrimary)!.click()
     await settle()
-    expect(onEdit).toHaveBeenCalledWith('edited text', true, [])
+    expect(onEdit).toHaveBeenCalledWith({ text: 'edited text', withFiles: true, images: [], fallbackRefs: [] })
     expect(document.querySelector('.' + CLASS.popover)).toBeNull()
   })
 
-  it('refuses an empty message without calling the host', () => {
-    const onEdit = vi.fn((_text: string, _withFiles: boolean, _images: readonly File[]): Promise<boolean> => Promise.resolve(true))
-    openEditDialog(onEdit, async () => ({ kind: 'success', files: [], backupOff: false }))
-    field().value = '   '
-    primary().click()
-    expect(onEdit).not.toHaveBeenCalled()
-    expect(document.querySelector('.' + CLASS.editError)?.textContent).toBe('edit.empty')
-  })
-
-  it('keeps the dialog and the typed text when the host cannot send', async () => {
-    openEditDialog(() => Promise.resolve(false), async () => ({ kind: 'success', files: [], backupOff: false }))
-    field().value = 'edited text'
-    primary().click()
-    await settle()
-    expect(document.querySelector('.' + CLASS.popover)).not.toBeNull()
-    expect(field().value).toBe('edited text')
-    expect(document.querySelector('.' + CLASS.editError)?.textContent).toBe('edit.sendFailed')
-  })
-
   it('attaches a pasted image and sends it with the edit', async () => {
-    const onEdit = vi.fn((_text: string, _withFiles: boolean, _images: readonly File[]): Promise<boolean> => Promise.resolve(true))
+    const onEdit = vi.fn((_s: Parameters<EditCall>[0]) => Promise.resolve({ ok: true }))
     openEditDialog(onEdit)
     const pasted = imageFile()
     const event = pasteFiles([pasted])
     expect(event.defaultPrevented).toBe(true)
     expect(chips().length).toBe(1)
-    primary().click()
+    document.querySelector<HTMLButtonElement>('.' + CLASS.popoverPrimary)!.click()
     await settle()
-    expect(onEdit).toHaveBeenCalledWith('hello there', false, [pasted])
+    expect(onEdit).toHaveBeenCalledWith({ text: 'hello there', withFiles: false, images: [pasted], fallbackRefs: [] })
     expect(document.querySelector('.' + CLASS.popover)).toBeNull()
   })
 
-  it('attaches images dropped on the dialog', async () => {
-    const onEdit = vi.fn((_text: string, _withFiles: boolean, _images: readonly File[]): Promise<boolean> => Promise.resolve(true))
+  it('attaches images dropped on the dialog and drops removed ones from the send', async () => {
+    const onEdit = vi.fn((_s: Parameters<EditCall>[0]) => Promise.resolve({ ok: true }))
     openEditDialog(onEdit)
     const dropped = imageFile('drop.webp', 'image/webp')
-    const event = dropFiles([dropped])
-    expect(event.defaultPrevented).toBe(true)
+    expect(dropFiles([dropped]).defaultPrevented).toBe(true)
     expect(chips().length).toBe(1)
-    primary().click()
-    await settle()
-    expect(onEdit).toHaveBeenCalledWith('hello there', false, [dropped])
-  })
-
-  it('drops a removed image from the send', async () => {
-    const onEdit = vi.fn((_text: string, _withFiles: boolean, _images: readonly File[]): Promise<boolean> => Promise.resolve(true))
-    openEditDialog(onEdit)
-    pasteFiles([imageFile()])
     document.querySelector<HTMLButtonElement>('.' + CLASS.editChipRemove)!.click()
     expect(chips().length).toBe(0)
-    primary().click()
+    document.querySelector<HTMLButtonElement>('.' + CLASS.popoverPrimary)!.click()
     await settle()
-    expect(onEdit).toHaveBeenCalledWith('hello there', false, [])
+    expect(onEdit).toHaveBeenCalledWith({ text: 'hello there', withFiles: false, images: [], fallbackRefs: [] })
   })
 
   it('ignores a paste that carries no accepted image type', () => {
@@ -399,14 +438,67 @@ describe('openEditPopover (edit and resend)', () => {
     expect(chips().length).toBe(0)
   })
 
-  it('keeps the attached image on screen when the host cannot send', async () => {
-    openEditDialog(() => Promise.resolve(false))
-    const image = imageFile()
-    pasteFiles([image])
-    primary().click()
+  it('keeps the original images as removable thumbnails and sends the kept ones', async () => {
+    const onEdit = vi.fn((_s: Parameters<EditCall>[0]) => Promise.resolve({ ok: true }))
+    openEditDialog(onEdit, previewValue({
+      attachments: [{ type: 'image', attachment: { attachmentId: 'att-1', mediaType: 'image/png', bytes: 3, width: 4, height: 4, name: 'orig.png' } }],
+    }))
     await settle()
-    expect(document.querySelector('.' + CLASS.editError)?.textContent).toBe('edit.sendFailed')
+    await settle()
     expect(chips().length).toBe(1)
-    expect(field().value).toBe('hello there')
+    document.querySelector<HTMLButtonElement>('.' + CLASS.popoverPrimary)!.click()
+    await settle()
+    const sent = onEdit.mock.calls[0]?.[0]
+    expect(sent?.images.length).toBe(1)
+    expect(sent?.images[0]?.name).toBe('orig.png')
+    expect(sent?.fallbackRefs).toEqual([])
+  })
+
+  it('drops a removed original image from the send', async () => {
+    const onEdit = vi.fn((_s: Parameters<EditCall>[0]) => Promise.resolve({ ok: true }))
+    openEditDialog(onEdit, previewValue({
+      attachments: [{ type: 'image', attachment: { attachmentId: 'att-1', mediaType: 'image/png', bytes: 3, width: 4, height: 4, name: 'orig.png' } }],
+    }))
+    await settle()
+    await settle()
+    document.querySelector<HTMLButtonElement>('.' + CLASS.editChipRemove)!.click()
+    expect(chips().length).toBe(0)
+    document.querySelector<HTMLButtonElement>('.' + CLASS.popoverPrimary)!.click()
+    await settle()
+    expect(onEdit).toHaveBeenCalledWith({ text: 'hello there', withFiles: false, images: [], fallbackRefs: [] })
+  })
+
+  it('keeps the dialog, text and images when the head changed during editing', async () => {
+    const onEdit = vi.fn((_s: Parameters<EditCall>[0]): Promise<{ ok: boolean; code?: string }> => Promise.resolve({ ok: false, code: 'changed' }))
+    openEditDialog(onEdit)
+    pasteFiles([imageFile()])
+    field().value = 'edited text'
+    document.querySelector<HTMLButtonElement>('.' + CLASS.popoverPrimary)!.click()
+    await settle()
+    expect(document.querySelector('.' + CLASS.popover)).not.toBeNull()
+    expect(field().value).toBe('edited text')
+    expect(chips().length).toBe(1)
+    expect(document.querySelector('.' + CLASS.editError)?.textContent).toBe('edit.conflict.changed')
+    // A second press (now on the fresh head) is accepted.
+    onEdit.mockImplementationOnce(() => Promise.resolve({ ok: true }))
+    document.querySelector<HTMLButtonElement>('.' + CLASS.popoverPrimary)!.click()
+    await settle()
+    expect(onEdit).toHaveBeenCalledTimes(2)
+    expect(document.querySelector('.' + CLASS.popover)).toBeNull()
+  })
+
+  it('refuses an empty message without calling the host and keeps failed sends on screen', async () => {
+    const onEdit = vi.fn((_s: Parameters<EditCall>[0]) => Promise.resolve({ ok: false, code: 'internal' }))
+    openEditDialog(onEdit)
+    field().value = '   '
+    document.querySelector<HTMLButtonElement>('.' + CLASS.popoverPrimary)!.click()
+    expect(onEdit).not.toHaveBeenCalled()
+    expect(document.querySelector('.' + CLASS.editError)?.textContent).toBe('edit.empty')
+    field().value = 'edited text'
+    document.querySelector<HTMLButtonElement>('.' + CLASS.popoverPrimary)!.click()
+    await settle()
+    expect(document.querySelector('.' + CLASS.popover)).not.toBeNull()
+    expect(field().value).toBe('edited text')
+    expect(document.querySelector('.' + CLASS.editError)?.textContent).toBe('edit.sendFailed')
   })
 })

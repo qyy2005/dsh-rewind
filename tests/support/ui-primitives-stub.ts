@@ -13,6 +13,11 @@
  */
 import { cloneElement, createElement, useState, type ReactElement, type ReactNode } from 'react'
 
+/** The real device check; defaults to desktop. */
+export function isMobileDevice(): boolean {
+  return false
+}
+
 /** The real `Switch` contract: a controlled `role="switch"` button with a label. */
 export function Switch({ checked, onChange, label, disabled = false, title, className }: {
   readonly checked: boolean
@@ -40,7 +45,8 @@ export function Tooltip(props: {
   readonly side?: string
   readonly children: ReactElement
 }): ReactNode {
-  return cloneElement(props.children, { 'data-tooltip': props.label })
+  // React 19 infers cloneElement's props from the element type; the real Tooltip accepts any anchor.
+  return cloneElement(props.children as ReactElement<{ 'data-tooltip': string }>, { 'data-tooltip': props.label })
 }
 
 /** The real `Tag` contract: a read-only capsule that renders its children. */
