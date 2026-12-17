@@ -6,6 +6,16 @@ and the release steps are documented in
 
 <!-- Release notes for v0.15.0 and earlier live in the GitHub Releases. -->
 
+## [0.29.1] - 2026-12-17
+
+> 适配 DSH >=0.3.0-rc.1 <0.4.0-0
+
+### 问题修复
+
+- **修复编辑并重发铅笔按钮不显示。** 0.29.0 把铅笔作为 conversation.chat.user-actions 槽的第二个独立注册，但运行时没有被渲染；现在把铅笔与回退按钮放进同一个槽位条目里一起渲染（铅笔紧跟在 ↶ 后面），并补充了槽位渲染测试。
+
+**Full Changelog**: https://github.com/qyy2005/dsh-rewind/compare/v0.29.0...v0.29.1
+
 ## [0.29.0] - 2026-12-17
 
 > 适配 DSH `>=0.3.0-rc.1 <0.4.0-0`

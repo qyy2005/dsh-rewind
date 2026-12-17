@@ -33,7 +33,7 @@ import {
 import { closePopover, openEditPopover, openPopover } from './popover.ts'
 import { installChatViewVisibility } from './visibility.ts'
 import { installRowAction, type SlotLedger } from './mount.tsx'
-import { editSlotEntry, rewindActionRenderer, rewindSlotEntry, type EditTargetInfo } from './action.tsx'
+import { rewindActionRenderer, rewindSlotEntry, type EditTargetInfo } from './action.tsx'
 import { createPendingBridge } from './pending-mount.tsx'
 import { composerSurface, isRewindInertSession, runEditAndResend, runRewindAndFill, writeComposer } from './rewind-flow.ts'
 import type { MessageImageRef } from './hidden.ts'
@@ -698,24 +698,11 @@ export function apply(ctx: ClientContext): void {
           canRewindIn,
           (target, anchor, text) => { openRewindFor(target.sessionId, target.messageId, anchor, text) },
           takeover,
+          (info, anchor) => { openEditFor(info, anchor) },
         ),
       ))
     } catch (error) {
       rewindLog.error('action', 'rewind action slot registration failed', error)
-    }
-
-    // The pencil sits right after the rewind button in the same official slot.
-    try {
-      yield slots.inject(USER_ACTIONS_SLOT, () => slots.register(
-        { name: USER_ACTIONS_SLOT, id: 'dsh-rewind-edit', locale: NS, order: 110 },
-        editSlotEntry(
-          canRewindIn,
-          (info, anchor) => { openEditFor(info, anchor) },
-          takeover,
-        ),
-      ))
-    } catch (error) {
-      rewindLog.error('action', 'edit action slot registration failed', error)
     }
 
     // ---- pending (unclaimed) steering retract ----

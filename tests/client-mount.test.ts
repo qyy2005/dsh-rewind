@@ -410,9 +410,11 @@ describe('user-action slot entry', () => {
   /** One chat-node fixture the slot's `useChat` selector reads. */
   type NodeFixture = {
     readonly kind: string
+    readonly anchorSeq?: number
     readonly data: {
       readonly messageId?: string
       readonly content?: readonly { readonly type: string; readonly text?: string }[]
+      readonly time?: number
     }
   }
 
@@ -450,5 +452,35 @@ describe('user-action slot entry', () => {
     })
     act(() => { rewoundButton(container)!.click() })
     expect(opened[0]!.text).toBe('hello world')
+  })
+
+  it('renders the pencil after rewind in the same slot entry and opens the edit target with its impact count', () => {
+    const rewinds: { target: { sessionId: string; messageId: string }; text: string }[] = []
+    const edits: { target: { sessionId: string; messageId: string }; text: string; withdrawnMessages: number }[] = []
+    const Entry = rewindSlotEntry(
+      () => true,
+      (target, _anchor, text) => rewinds.push({ target, text }),
+      takeoverStore(),
+      (info) => edits.push({ target: info.target, text: info.text, withdrawnMessages: info.withdrawnMessages }),
+    )
+    const container = render(Entry, {
+      sessionId: 's1',
+      messageId: 'm-1',
+      t,
+      useChat: useChatOver([
+        { kind: 'assistant', anchorSeq: 8, data: { messageId: 'a-0' } } as never,
+        { kind: 'user', anchorSeq: 10, data: { messageId: 'm-1', content: [{ type: 'text', text: 'hello' }], time: 1234 } },
+        { kind: 'assistant', anchorSeq: 12, data: { messageId: 'a-1' } } as never,
+        { kind: 'user', anchorSeq: 14, data: { messageId: 'm-2', content: [] } } as never,
+      ]),
+    })
+    const buttons = [...container.querySelectorAll<HTMLButtonElement>('button')]
+    expect(buttons.length).toBe(2)
+    expect(buttons[0]!.getAttribute('aria-label')).toBe('button.aria')
+    expect(buttons[1]!.getAttribute('aria-label')).toBe('edit.button.aria')
+    act(() => { buttons[0]!.click() })
+    expect(rewinds[0]!.text).toBe('hello')
+    act(() => { buttons[1]!.click() })
+    expect(edits).toEqual([{ target: { sessionId: 's1', messageId: 'm-1' }, text: 'hello', withdrawnMessages: 2 }])
   })
 })

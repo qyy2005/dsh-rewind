@@ -234,12 +234,10 @@ describe('client plugin lifecycle', () => {
     // still a component takeover, and the zero-UI bridge mounts the pending
     // retract layer.
     expect(mounted.slotEntries.map(entry => entry.name))
-      .toEqual(['plugins.bundle.config', 'conversation.chat.user-actions', 'conversation.chat.user-actions', 'conversation.session.header.actions'])
+      .toEqual(['plugins.bundle.config', 'conversation.chat.user-actions', 'conversation.session.header.actions'])
     expect(mounted.slotEntries[0]?.key).toBe('dsh-rewind-plugin')
     expect(mounted.slotEntries[1]?.id).toBe('dsh-rewind')
-    // The fork's pencil seats in the same official slot right after rewind.
-    expect(mounted.slotEntries[2]?.id).toBe('dsh-rewind-edit')
-    expect(mounted.slotEntries[3]?.id).toBe('dsh-rewind-pending')
+    expect(mounted.slotEntries[2]?.id).toBe('dsh-rewind-pending')
     expect([...mounted.registered].sort()).toEqual(['rewind', 'undo'])
     mounted.dispose()
   })

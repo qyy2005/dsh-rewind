@@ -144,21 +144,33 @@ export function rewindSlotEntry(
   eligible: (sessionId: string) => boolean,
   open: (target: UserActionTarget, anchor: HTMLElement, text: string) => void,
   takeover: TakeoverStore,
+  openEdit?: (info: EditTargetInfo, anchor: HTMLElement) => void,
 ): (props: UserActionSlotProps) => ReactNode {
   return function UserActionEntry(props: UserActionSlotProps): ReactNode {
     // The slot carries identity only; the chat store is the client-side text
     // source, so the target line does not wait for the preview transport.
     const nodes = props.useChat(snapshot => snapshot.nodes)
-    return gatedEntry(
-      props.t,
-      eligible,
-      (target: UserActionTarget, anchor) => open(
-        { sessionId: target.sessionId, messageId: target.messageId },
-        anchor,
-        textOf(nodes, target.messageId),
-      ),
-      takeover,
-    )(props)
+    if (!eligible(props.sessionId)) return null
+    const rewind = (
+      <GatedRowAction
+        takeover={takeover}
+        t={props.t}
+        titleKey="button.title"
+        ariaKey="button.aria"
+        open={anchor => open({ sessionId: props.sessionId, messageId: props.messageId }, anchor, textOf(nodes, props.messageId))}
+      />
+    )
+    if (openEdit === undefined) return rewind
+    // The pencil follows the rewind button in the same action row. Both are
+    // rendered by this one slot entry so the fork's edit button travels with
+    // the rewind button inside the official user-actions list.
+    const info = editTargetInfo(nodes, props.sessionId, props.messageId)
+    return (
+      <>
+        {rewind}
+        <GatedEditAction takeover={takeover} t={props.t} open={anchor => openEdit(info, anchor)} />
+      </>
+    )
   }
 }
 
