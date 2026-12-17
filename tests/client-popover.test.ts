@@ -397,6 +397,15 @@ describe('openEditPopover (edit and resend, fork addition)', () => {
     const fileSwitch = document.querySelector<HTMLButtonElement>('.' + CLASS.editSwitch)!
     expect(fileSwitch.hidden).toBe(false)
     expect(document.querySelector('.' + CLASS.editFileList)?.textContent).toContain('a.ts')
+    // Nocturne: the count breakdown rides next to the summary, the round add
+    // button sits in the tool rail and there is no duplicated count on the
+    // footer switch.
+    const breakdown = document.querySelector('.' + CLASS.editBreakdown)
+    expect(breakdown?.textContent).toContain('edit.tag.restore')
+    expect(breakdown?.textContent).toContain('edit.tag.delete')
+    expect(document.querySelector('.' + CLASS.editTools)?.textContent).toContain('edit.attach.add')
+    expect(document.querySelector('.' + CLASS.editTools)?.textContent).toContain('edit.attach.hint')
+    expect(document.querySelector('.' + CLASS.editSwitch)?.textContent).toContain('edit.scope.both')
     field().value = 'edited text'
     fileSwitch.click()
     document.querySelector<HTMLButtonElement>('.' + CLASS.popoverPrimary)!.click()

@@ -25,31 +25,40 @@ export const CLASS = {
   guardHint: 'dsh-rewind-guard-hint',
   edit: 'dsh-rewind-edit',
   editHeader: 'dsh-rewind-edit-header',
-  editTime: 'dsh-rewind-edit-time',
   editMark: 'dsh-rewind-edit-mark',
+  editTime: 'dsh-rewind-edit-time',
   editClose: 'dsh-rewind-edit-close',
-  editQuote: 'dsh-rewind-edit-quote',
-  editInput: 'dsh-rewind-edit-input',
-  editSwitch: 'dsh-rewind-edit-switch',
-  editSwitchCount: 'dsh-rewind-edit-switch-count',
-  editField: 'dsh-rewind-edit-field',
-  editBar: 'dsh-rewind-edit-bar',
-  editSpacer: 'dsh-rewind-edit-spacer',
-  editSend: 'dsh-rewind-edit-send',
-  editFiles: 'dsh-rewind-edit-files',
-  editFilePath: 'dsh-rewind-edit-file-path',
-  editFileTag: 'dsh-rewind-edit-file-tag',
-  editKbd: 'dsh-rewind-edit-kbd',
-  editFileList: 'dsh-rewind-edit-file-list',
-  editFoot: 'dsh-rewind-edit-foot',
   editNote: 'dsh-rewind-edit-note',
-  editError: 'dsh-rewind-edit-error',
+  editInput: 'dsh-rewind-edit-input',
+  editTools: 'dsh-rewind-edit-tools',
+  editAddButton: 'dsh-rewind-edit-add-button',
+  editPlus: 'dsh-rewind-edit-plus',
+  editAddLabel: 'dsh-rewind-edit-add-label',
+  editTip: 'dsh-rewind-edit-tip',
   editAttach: 'dsh-rewind-edit-attach',
   editAttachHint: 'dsh-rewind-edit-attach-hint',
   editChip: 'dsh-rewind-edit-chip',
   editChipThumb: 'dsh-rewind-edit-chip-thumb',
+  editChipPlaceholder: 'dsh-rewind-edit-chip-placeholder',
   editChipRemove: 'dsh-rewind-edit-chip-remove',
   editDropping: 'dsh-rewind-edit-dropping',
+  editFiles: 'dsh-rewind-edit-files',
+  editFilesSummaryText: 'dsh-rewind-edit-files-summary-text',
+  editBreakdown: 'dsh-rewind-edit-breakdown',
+  editBrk: 'dsh-rewind-edit-brk',
+  editBrkSep: 'dsh-rewind-edit-brk-sep',
+  editChevron: 'dsh-rewind-edit-chevron',
+  editFileList: 'dsh-rewind-edit-file-list',
+  editFilePath: 'dsh-rewind-edit-file-path',
+  editFileTag: 'dsh-rewind-edit-file-tag',
+  editError: 'dsh-rewind-edit-error',
+  editBar: 'dsh-rewind-edit-bar',
+  editSpacer: 'dsh-rewind-edit-spacer',
+  editSwitch: 'dsh-rewind-edit-switch',
+  editSwitchLabel: 'dsh-rewind-edit-switch-label',
+  editTrack: 'dsh-rewind-edit-track',
+  editKbd: 'dsh-rewind-edit-kbd',
+  editSend: 'dsh-rewind-edit-send',
 } as const
 
 /** One injected stylesheet (scoped under `.dsh-rewind-*`). */
@@ -279,69 +288,56 @@ export const STYLE = `
   color: var(--dsw-alias-label-tertiary);
 }
 
-/* ---- Edit-and-resend composer ----
-   Composed like a chat composer rather than a form: the panel is the card, the
-   text sits in one filled well, and the tools ride a toolbar inside the same
-   surface with a round send as the only primary. Surfaces are separated by a
-   tone step; the only line is the focus ring that says where the caret is. */
+/* ---- Edit-and-resend dialog · Nocturne (fork addition) ----
+   A dark composer-floating card drawn from the user's bookmarked UI
+   (React Bits Prompt Bar, Graphical, Appllama): the card itself is the
+   writing surface, no second filled box inside it, a round + button for
+   images, hairline-separated lists, and one violet accent only where a
+   state is on. Every colour is a --dsw-* token, so the same structure
+   follows the app's light and dark themes. */
 .dsh-rewind-popover.dsh-rewind-edit {
+  width: min(460px, calc(100vw - 24px));
   min-width: min(460px, calc(100vw - 24px));
   max-width: min(460px, calc(100vw - 24px));
-  padding: 16px 16px 14px;
-  border-radius: 16px;
+  padding: 18px 18px 15px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 22px;
+  background: var(--dsw-specific-menu, var(--dsw-alias-bg-layer-3));
+  box-shadow: var(--dsw-elevation-prominent);
+  overflow: hidden;
 }
-/* The dialog opens downward from the pencil, so the transform origin sits on
-   that corner and the panel appears to unfold out of the button. The curve
-   starts fast and lands soft (no bounce): a pop reads as a glitch, a spring
-   reads as a toy. */
-.dsh-rewind-popover.dsh-rewind-edit {
-  transform-origin: bottom right;
+.dsh-rewind-popover.dsh-rewind-edit [hidden] {
+  display: none !important;
 }
-.dsh-rewind-popover.dsh-rewind-edit.dsh-rewind-popover-below {
-  transform-origin: top right;
-}
-@media (prefers-reduced-motion: no-preference) {
-  .dsh-rewind-popover.dsh-rewind-edit {
-    animation: dsh-rewind-edit-in 220ms cubic-bezier(0.16, 1, 0.3, 1);
-  }
-}
-@keyframes dsh-rewind-edit-in {
-  from {
-    opacity: 0;
-    transform: translateY(-6px) scale(0.96);
-  }
-  60% {
-    opacity: 1;
-  }
-  to {
-    opacity: 1;
-    transform: none;
-  }
+.dsh-rewind-popover.dsh-rewind-edit.dsh-rewind-edit-dropping {
+  border-color: var(--dsw-alias-state-done-primary);
 }
 .dsh-rewind-edit-header {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 9px;
 }
 .dsh-rewind-edit-mark {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex: none;
-  width: 28px;
-  height: 28px;
-  margin-right: 2px;
-  border-radius: 9px;
-  background: color-mix(in srgb, var(--dsw-alias-label-primary) 8%, transparent);
+  width: 30px;
+  height: 30px;
+  margin-right: 1px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--dsw-alias-label-primary) 5%, transparent);
+  box-shadow: inset 0 0 0 1px var(--dsw-alias-border-l1);
   color: var(--dsw-alias-label-secondary);
 }
 .dsh-rewind-edit-header .dsh-rewind-popover-title {
-  font-size: 15px;
   flex: 1;
   min-width: 0;
+  font-size: 15px;
   font-weight: 600;
   line-height: 22px;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.01em;
+  color: var(--dsw-alias-label-primary);
 }
 .dsh-rewind-edit-time {
   margin-right: 2px;
@@ -349,17 +345,18 @@ export const STYLE = `
   line-height: 16px;
   color: var(--dsw-alias-label-tertiary);
   font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
 }
 .dsh-rewind-edit-close {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex: none;
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   padding: 0;
   border: 0;
-  border-radius: 7px;
+  border-radius: 8px;
   background: transparent;
   color: var(--dsw-alias-label-tertiary);
   cursor: pointer;
@@ -370,74 +367,123 @@ export const STYLE = `
   color: var(--dsw-alias-label-secondary);
 }
 .dsh-rewind-edit-close:focus-visible {
-  outline: 2px solid var(--dsw-alias-button-primary-fill);
+  outline: 2px solid var(--dsw-alias-state-done-primary);
   outline-offset: 1px;
 }
 .dsh-rewind-edit-note {
   display: flex;
   align-items: flex-start;
   gap: 6px;
-  margin-top: 4px;
+  margin-top: 9px;
   font-size: 12px;
-  line-height: 17px;
-  color: var(--dsw-alias-label-tertiary);
+  line-height: 18px;
+  color: var(--dsw-alias-label-secondary);
 }
 .dsh-rewind-edit-note svg {
   flex: none;
-  margin-top: 2px;
-}
-.dsh-rewind-edit-field {
-  margin-top: 12px;
-  padding: 10px 12px;
-  border-radius: 12px;
-  background: color-mix(in srgb, var(--dsw-alias-label-primary) 7%, transparent);
-  transition: background 130ms ease, box-shadow 130ms ease;
-}
-.dsh-rewind-edit-field:focus-within {
-  background: color-mix(in srgb, var(--dsw-alias-label-primary) 5%, transparent);
-  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--dsw-alias-button-primary-fill) 55%, transparent);
+  margin-top: 3px;
+  color: var(--dsw-alias-label-tertiary);
 }
 .dsh-rewind-edit-input {
   box-sizing: border-box;
   display: block;
   width: 100%;
-  min-height: 72px;
+  min-height: 64px;
   max-height: 260px;
-  margin: 0;
+  margin: 15px 0 0;
   padding: 0;
   border: 0;
   background: transparent;
   color: var(--dsw-alias-label-primary);
-  caret-color: var(--dsw-alias-label-primary);
+  caret-color: var(--dsw-alias-state-done-primary);
   font: inherit;
-  font-size: 14px;
-  line-height: 22px;
+  font-size: 14.5px;
+  line-height: 25px;
+  letter-spacing: 0.003em;
   resize: none;
   outline: none;
 }
-/* Pasted or dropped images ride under the text well as thumbnails, the way the
-   composer's own attachment rail does; the remove control only shows on hover
-   or focus so the row stays quiet. */
+.dsh-rewind-edit-input:focus-visible {
+  outline: none;
+}
+.dsh-rewind-edit-tools {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin-top: 16px;
+}
+.dsh-rewind-edit-add-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  cursor: pointer;
+  border-radius: 999px;
+}
+.dsh-rewind-edit-add-button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.dsh-rewind-edit-add-button:focus-visible {
+  outline: none;
+}
+.dsh-rewind-edit-add-button:focus-visible .dsh-rewind-edit-plus {
+  outline: 2px solid var(--dsw-alias-state-done-primary);
+  outline-offset: 2px;
+}
+.dsh-rewind-edit-plus {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--dsw-alias-label-primary) 5%, transparent);
+  box-shadow: inset 0 0 0 1px var(--dsw-alias-border-l1);
+  color: var(--dsw-alias-label-primary);
+  transition: background 120ms ease, box-shadow 120ms ease, color 120ms ease;
+}
+.dsh-rewind-edit-add-button:hover:not(:disabled) .dsh-rewind-edit-plus {
+  background: color-mix(in srgb, var(--dsw-alias-label-primary) 9%, transparent);
+}
+.dsh-rewind-edit-dropping .dsh-rewind-edit-plus {
+  box-shadow: inset 0 0 0 1.5px var(--dsw-alias-state-done-primary);
+  color: var(--dsw-alias-state-done-primary);
+}
+.dsh-rewind-edit-add-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 18px;
+  letter-spacing: 0.01em;
+  color: var(--dsw-alias-label-secondary);
+}
+.dsh-rewind-edit-tip {
+  margin-left: auto;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--dsw-alias-label-tertiary);
+  letter-spacing: 0.02em;
+}
 .dsh-rewind-edit-attach {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
   gap: 8px;
-  margin-top: 8px;
-}
-.dsh-rewind-edit-attach-hint {
-  font-size: 11.5px;
-  line-height: 16px;
-  color: var(--dsw-alias-label-tertiary);
+  margin-top: 12px;
 }
 .dsh-rewind-edit-chip {
   position: relative;
   flex: none;
-  width: 44px;
-  height: 44px;
-  border-radius: 10px;
+  width: 46px;
+  height: 46px;
+  border-radius: 12px;
   overflow: hidden;
-  background: color-mix(in srgb, var(--dsw-alias-label-primary) 7%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-label-primary) 6%, transparent);
+  box-shadow: 0 0 0 1px var(--dsw-alias-border-l2), 0 2px 6px rgba(0, 0, 0, 0.18);
 }
 .dsh-rewind-edit-chip-thumb {
   display: block;
@@ -445,43 +491,170 @@ export const STYLE = `
   height: 100%;
   object-fit: cover;
 }
-.dsh-rewind-edit-chip-remove {
-  position: absolute;
-  top: 2px;
-  right: 2px;
+.dsh-rewind-edit-chip-placeholder {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 18px;
-  height: 18px;
+  width: 100%;
+  height: 100%;
+  font-size: 9px;
+  letter-spacing: 0.08em;
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsh-rewind-edit-chip-remove {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 17px;
+  height: 17px;
   padding: 0;
   border: 0;
   border-radius: 999px;
   background: color-mix(in srgb, var(--dsw-alias-label-primary) 72%, transparent);
   color: var(--dsw-alias-label-primary-foreground);
   cursor: pointer;
-  opacity: 0;
-  transition: opacity 120ms ease;
+  opacity: 0.92;
+  transition: opacity 120ms ease, background 120ms ease;
 }
-.dsh-rewind-edit-chip:hover .dsh-rewind-edit-chip-remove,
-.dsh-rewind-edit-chip-remove:focus-visible {
+.dsh-rewind-edit-chip:hover .dsh-rewind-edit-chip-remove {
   opacity: 1;
 }
 .dsh-rewind-edit-chip-remove:disabled {
+  opacity: 0.35;
   cursor: default;
-  opacity: 0;
 }
-/* The drop target speaks once a file drag enters the panel (the same focus-ring
-   tone as the caret, so it reads as "this surface takes the file here"). */
-.dsh-rewind-popover.dsh-rewind-edit.dsh-rewind-edit-dropping .dsh-rewind-edit-field {
-  background: color-mix(in srgb, var(--dsw-alias-label-primary) 5%, transparent);
-  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--dsw-alias-button-primary-fill) 70%, transparent);
+.dsh-rewind-edit-files {
+  margin-top: 14px;
+}
+.dsh-rewind-edit-files > summary {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 24px;
+  list-style: none;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 18px;
+  color: var(--dsw-alias-label-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+.dsh-rewind-edit-files > summary::-webkit-details-marker {
+  display: none;
+}
+.dsh-rewind-edit-files > summary > svg {
+  flex: none;
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsh-rewind-edit-files > summary:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-done-primary);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+.dsh-rewind-edit-chevron {
+  display: inline-flex;
+  margin-left: auto;
+  color: var(--dsw-alias-label-tertiary);
+  transition: transform 160ms ease;
+}
+.dsh-rewind-edit-files[open] .dsh-rewind-edit-chevron {
+  transform: rotate(90deg);
+}
+.dsh-rewind-edit-breakdown {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 3px;
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 16px;
+  color: var(--dsw-alias-label-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+.dsh-rewind-edit-brk {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.dsh-rewind-edit-brk i {
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+}
+.dsh-rewind-edit-brk.restore i {
+  background: var(--dsw-alias-state-success-primary);
+}
+.dsh-rewind-edit-brk.delete i {
+  background: var(--dsw-alias-state-error-primary);
+}
+.dsh-rewind-edit-brk-sep {
+  opacity: 0.5;
+}
+.dsh-rewind-edit-file-list {
+  margin: 5px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.dsh-rewind-edit-file-list li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 29px;
+  padding: 0 2px 0 19px;
+  border-top: 1px solid color-mix(in srgb, var(--dsw-alias-label-primary) 7%, transparent);
+  font-size: 11.5px;
+  color: var(--dsw-alias-label-secondary);
+}
+.dsh-rewind-edit-file-path {
+  flex: 1;
+  min-width: 0;
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-size: 10.8px;
+  letter-spacing: -0.01em;
+  color: var(--dsw-alias-label-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dsh-rewind-edit-file-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.5px;
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsh-rewind-edit-file-tag i {
+  display: inline-block;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+}
+.dsh-rewind-edit-file-tag.restore i {
+  background: var(--dsw-alias-state-success-primary);
+}
+.dsh-rewind-edit-file-tag.delete i {
+  background: var(--dsw-alias-state-error-primary);
+}
+.dsh-rewind-edit-error {
+  margin-top: 10px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--dsw-alias-label-danger) 10%, transparent);
+  color: var(--dsw-alias-label-danger);
+  font-size: 12px;
+  line-height: 18px;
 }
 .dsh-rewind-edit-bar {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-top: 12px;
+  margin-top: 15px;
+  padding-top: 12px;
+  border-top: 1px solid color-mix(in srgb, var(--dsw-alias-label-primary) 7%, transparent);
 }
 .dsh-rewind-edit-spacer {
   flex: 1;
@@ -489,190 +662,111 @@ export const STYLE = `
 .dsh-rewind-edit-switch {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  height: 26px;
-  padding: 0 10px 0 8px;
+  gap: 8px;
+  height: 30px;
+  padding: 0;
   border: 0;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--dsw-alias-label-primary) 6%, transparent);
-  color: var(--dsw-alias-label-secondary);
+  background: transparent;
   font: inherit;
-  font-size: 11.5px;
-  line-height: 16px;
+  font-size: 12.5px;
   font-weight: 500;
+  line-height: 18px;
+  letter-spacing: 0.01em;
+  color: var(--dsw-alias-label-secondary);
   cursor: pointer;
-  transition: background 130ms ease, color 130ms ease;
-}
-.dsh-rewind-edit-switch:hover:not([aria-checked='true']) {
-  color: var(--dsw-alias-label-primary);
 }
 .dsh-rewind-edit-switch[aria-checked='true'] {
-  background: color-mix(in srgb, var(--dsw-alias-label-primary) 13%, transparent);
-  color: var(--dsw-alias-label-primary);
-}
-.dsh-rewind-edit-switch[aria-checked='true'] svg {
   color: var(--dsw-alias-label-primary);
 }
 .dsh-rewind-edit-switch:focus-visible {
-  outline: 2px solid var(--dsw-alias-button-primary-fill);
+  outline: 2px solid var(--dsw-alias-state-done-primary);
   outline-offset: 2px;
+  border-radius: 8px;
 }
 .dsh-rewind-edit-switch:disabled {
   opacity: 0.45;
   cursor: default;
 }
-.dsh-rewind-edit-switch svg {
+.dsh-rewind-edit-track {
+  position: relative;
+  flex: none;
+  width: 28px;
+  height: 16px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--dsw-alias-label-primary) 16%, transparent);
+  transition: background 160ms ease;
+}
+.dsh-rewind-edit-track::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
   width: 12px;
   height: 12px;
-  flex: none;
+  border-radius: 50%;
+  background: var(--dsw-static-neutral-bluish-00, #fff);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+  transition: transform 160ms ease;
 }
-.dsh-rewind-edit-switch-count {
-  min-width: 16px;
-  height: 16px;
-  padding: 0 4px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--dsw-alias-label-primary) 10%, transparent);
+.dsh-rewind-edit-switch[aria-checked='true'] .dsh-rewind-edit-track {
+  background: var(--dsw-alias-state-done-primary);
+}
+.dsh-rewind-edit-switch[aria-checked='true'] .dsh-rewind-edit-track::after {
+  transform: translateX(12px);
+}
+.dsh-rewind-edit-kbd {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-right: 3px;
   font-size: 10.5px;
+  color: var(--dsw-alias-label-tertiary);
+}
+.dsh-rewind-edit-kbd kbd {
+  font: inherit;
   line-height: 16px;
-  text-align: center;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--dsw-alias-label-primary) 4%, transparent);
+  border: 1px solid var(--dsw-alias-border-l2);
+  color: var(--dsw-alias-label-tertiary);
 }
-.dsh-rewind-edit-switch-count:empty {
-  display: none;
-}
-.dsh-rewind-popover.dsh-rewind-edit .dsh-rewind-popover-ghost {
-  height: 28px;
-  padding: 0 12px;
-  border-radius: 999px;
-  font-size: 12px;
-  font-weight: 500;
-}
-.dsh-rewind-popover.dsh-rewind-edit .dsh-rewind-edit-send {
+.dsh-rewind-edit-send.dsh-rewind-popover-primary {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex: none;
   width: 32px;
   height: 32px;
   padding: 0;
+  border: 0;
   border-radius: 50%;
   background: var(--dsw-alias-button-primary-fill);
   color: var(--dsw-alias-label-primary-foreground);
-  transition: background 130ms ease, transform 120ms ease, opacity 120ms ease;
+  box-shadow: 0 3px 8px -2px rgba(0, 0, 0, 0.35);
+  cursor: pointer;
+  transition: background 130ms ease, opacity 130ms ease;
 }
-.dsh-rewind-popover.dsh-rewind-edit .dsh-rewind-edit-send:hover:not(:disabled) {
+.dsh-rewind-edit-send.dsh-rewind-popover-primary:hover:not(:disabled) {
   background: var(--dsw-alias-button-primary-hover);
 }
-.dsh-rewind-popover.dsh-rewind-edit .dsh-rewind-edit-send:active:not(:disabled) {
-  transform: scale(0.94);
-}
-.dsh-rewind-popover.dsh-rewind-edit .dsh-rewind-edit-send:disabled {
-  opacity: 0.4;
+.dsh-rewind-edit-send.dsh-rewind-popover-primary:disabled {
+  opacity: 0.55;
   cursor: default;
 }
-.dsh-rewind-popover.dsh-rewind-edit .dsh-rewind-edit-send:focus-visible {
-  outline: 2px solid var(--dsw-alias-button-primary-fill);
+.dsh-rewind-edit-send.dsh-rewind-popover-primary:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-done-primary);
   outline-offset: 2px;
 }
-.dsh-rewind-edit-files {
-  margin-top: 10px;
-  font-size: 11px;
-  line-height: 16px;
-  color: var(--dsw-alias-label-tertiary);
-}
-.dsh-rewind-edit-files > summary svg {
-  flex: none;
-}
-.dsh-rewind-edit-files > summary {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  width: max-content;
-  max-width: 100%;
-  padding: 2px 0;
-  list-style: none;
-  cursor: pointer;
-}
-.dsh-rewind-edit-files > summary::-webkit-details-marker {
-  display: none;
-}
-.dsh-rewind-edit-files > summary::before {
-  content: '';
-  flex: none;
-  width: 5px;
-  height: 5px;
-  margin-left: 2px;
-  border-right: 1.4px solid currentColor;
-  border-bottom: 1.4px solid currentColor;
-  transform: rotate(-45deg);
-  transition: transform 120ms ease;
-}
-.dsh-rewind-edit-files[open] > summary::before {
-  transform: rotate(45deg);
-}
-.dsh-rewind-edit-file-list {
-  margin: 8px 0 0;
-  padding: 8px 10px;
-  border-radius: 9px;
-  background: color-mix(in srgb, var(--dsw-alias-label-primary) 5%, transparent);
-  max-height: 132px;
-  overflow: auto;
-  list-style: none;
-}
-.dsh-rewind-edit-file-list li {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 2px 0;
-  color: var(--dsw-alias-label-secondary);
-}
-.dsh-rewind-edit-file-path {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  direction: rtl;
-  text-align: left;
-}
-.dsh-rewind-edit-file-tag {
-  flex: none;
-  height: 16px;
-  padding: 0 6px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--dsw-alias-label-primary) 8%, transparent);
-  font-size: 10.5px;
-  line-height: 16px;
-  color: var(--dsw-alias-label-tertiary);
-}
-.dsh-rewind-edit-kbd {
-  margin-right: 4px;
-  font-size: 10.5px;
-  line-height: 16px;
-  letter-spacing: 0.02em;
-  color: var(--dsw-alias-label-tertiary);
-  white-space: nowrap;
-}
-.dsh-rewind-edit-error {
-  margin-top: 8px;
-  font-size: 12px;
-  line-height: 16px;
-  color: var(--dsw-alias-label-danger, #e5484d);
-}
-
-.dsh-rewind-guard-hint {
-  position: fixed;
-  z-index: 1000;
-  max-width: min(440px, calc(100vw - 24px));
-  padding: 8px 12px;
-  border: 0;
-  border-radius: var(--dsw-radius-md);
-  background: var(--dsw-specific-menu, var(--dsw-alias-bg-layer-3));
-  backdrop-filter: var(--dsw-menu-backdrop-filter);
-  isolation: isolate;
-  --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
-  box-shadow: var(--dsw-elevation-panel);
-  font-size: 13px;
-  line-height: 18px;
-  color: var(--dsw-alias-label-primary);
-  pointer-events: none;
+@media (prefers-reduced-motion: reduce) {
+  .dsh-rewind-edit-track,
+  .dsh-rewind-edit-track::after,
+  .dsh-rewind-edit-chevron,
+  .dsh-rewind-edit-plus,
+  .dsh-rewind-edit-close,
+  .dsh-rewind-edit-chip-remove,
+  .dsh-rewind-edit-send.dsh-rewind-popover-primary {
+    transition: none;
+  }
 }
 `

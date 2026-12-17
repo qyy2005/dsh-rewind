@@ -1,4 +1,4 @@
-/**
+﻿/**
  * The rewind mode-selection popover (plain DOM, no React). Step two of the
  * `/rewind` text flow: the target is already fixed (the picked message); the
  * popover offers the two modes. Choosing "both" fetches the impact list over
@@ -617,14 +617,17 @@ const EDIT_MEDIA_EXTENSION: Record<string, string> = {
   'image/gif': 'gif',
 }
 
-/** The restore glyph: a turn-back arrow, the same idea as the row's rewind action. */
-const RESTORE_GLYPH = '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">'
-  + '<path d="M4.6 2.2 2.2 4.6l2.4 2.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" />'
-  + '<path d="M2.2 4.6h4.3a3 3 0 0 1 3 3v1.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" /></svg>'
-
 /** The send glyph: an up arrow, the composition every chat composer already taught. */
 const SEND_GLYPH = '<svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">'
   + '<path d="M7 11V3.4M3.4 6.9 7 3.3l3.6 3.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>'
+
+/** The circular add-image button's plus glyph. */
+const PLUS_GLYPH = '<svg width="15" height="15" viewBox="0 0 14 14" fill="none" aria-hidden="true">'
+  + '<path d="M7 2.6v8.8M2.6 7h8.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" /></svg>'
+
+/** The row chevron; rotated by CSS while the details element is open. */
+const CHEVRON_GLYPH = '<svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true">'
+  + '<path d="M4.6 2.9 7.8 6l-3.2 3.1" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" /></svg>'
 
 /** The header mark: the same pencil the row action wears, at tile size. */
 const MARK_GLYPH = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">'
@@ -649,7 +652,7 @@ const CLOSE_GLYPH = '<svg width="12" height="12" viewBox="0 0 12 12" fill="none"
 /** Greedy autosize between the panel's two height bounds. */
 function autosizeEdit(input: HTMLTextAreaElement): void {
   input.style.height = 'auto'
-  input.style.height = `${Math.min(240, Math.max(84, input.scrollHeight))}px`
+  input.style.height = `${Math.min(260, Math.max(64, input.scrollHeight))}px`
 }
 
 interface EditAttachment {
@@ -707,7 +710,9 @@ export function openEditPopover(opts: EditPopoverOptions): void {
     impactLine.hidden = false
   }
 
-  const field = el('div', CLASS.editField)
+  // The card is the composer surface: the text sits directly on it, no second
+  // filled box. Under the text rides the Nocturne toolbar: a round plus button
+  // with its label, and the quiet paste/drop hint on the far right.
   const input = document.createElement('textarea')
   input.className = CLASS.editInput
   input.value = preview
@@ -715,15 +720,34 @@ export function openEditPopover(opts: EditPopoverOptions): void {
   input.spellcheck = false
   input.setAttribute('aria-label', t('edit.title'))
   input.addEventListener('input', () => autosizeEdit(input))
-  field.append(input)
 
-  // Attachments: original images of the edited message plus anything pasted or
-  // dropped into the dialog, all removable. Object URLs are revoked on removal
-  // and when the dialog closes.
+  const picker = document.createElement('input')
+  picker.type = 'file'
+  picker.accept = [...EDIT_IMAGE_TYPES].join(',')
+  picker.multiple = true
+  picker.hidden = true
+  picker.addEventListener('change', () => {
+    if (picker.files !== null && picker.files.length > 0) addImages([...picker.files])
+    picker.value = ''
+  })
+
+  const tools = el('div', CLASS.editTools)
+  const addButton = document.createElement('button')
+  addButton.type = 'button'
+  addButton.className = CLASS.editAddButton
+  addButton.setAttribute('aria-label', t('edit.attach.add'))
+  const plus = el('span', CLASS.editPlus)
+  plus.innerHTML = PLUS_GLYPH
+  addButton.append(plus, el('span', CLASS.editAddLabel, t('edit.attach.add')))
+  addButton.addEventListener('click', () => { picker.click() })
+  tools.append(addButton, el('span', CLASS.editTip, t('edit.attach.hint')))
+
+  // Attachments: original images of the edited message plus anything pasted,
+  // dropped or picked, all removable. The rail only exists when there is at
+  // least one thumbnail. Object URLs are revoked on removal and on close.
   const attachments: EditAttachment[] = []
   const attach = el('div', CLASS.editAttach)
-  const attachHint = el('span', CLASS.editAttachHint, t('edit.attach.hint'))
-  attach.append(attachHint)
+  attach.hidden = true
 
   const makeObjectUrl = (file: File): string => {
     try {
@@ -735,9 +759,11 @@ export function openEditPopover(opts: EditPopoverOptions): void {
 
   const renderAttach = (): void => {
     if (attachments.length === 0) {
-      attach.replaceChildren(attachHint)
+      attach.replaceChildren()
+      attach.hidden = true
       return
     }
+    attach.hidden = false
     attach.replaceChildren(...attachments.map((item, index) => {
       const chip = el('div', CLASS.editChip)
       chip.title = item.name
@@ -750,7 +776,7 @@ export function openEditPopover(opts: EditPopoverOptions): void {
       } else if (item.file === null) {
         // An original whose bytes could not be read locally still travels: the
         // host restores it from its durable reference on send.
-        chip.append(el('span', CLASS.editAttachHint, 'IMG'))
+        chip.append(el('span', CLASS.editChipPlaceholder, 'IMG'))
       }
       const remove = document.createElement('button')
       remove.type = 'button'
@@ -796,9 +822,9 @@ export function openEditPopover(opts: EditPopoverOptions): void {
     addImages(picked)
   })
 
-  // File restore: a chip in the composer's own toolbar, the way a composer
-  // carries its tools. It only appears once the preview reports something
-  // restorable — a control that cannot be turned on is decoration.
+  // File restore: a small switch beside its label, the way a composer's tool
+  // rail carries a toggle. It only appears once the preview reports something
+  // restorable.
   let withFiles = false
   const fileSwitch = document.createElement('button')
   fileSwitch.type = 'button'
@@ -807,10 +833,8 @@ export function openEditPopover(opts: EditPopoverOptions): void {
   fileSwitch.setAttribute('aria-checked', 'false')
   fileSwitch.setAttribute('aria-label', t('edit.files.toggle'))
   fileSwitch.hidden = true
-  fileSwitch.innerHTML = RESTORE_GLYPH
-  const fileSwitchLabel = el('span', '', t('edit.scope.both'))
-  const fileSwitchCount = el('span', CLASS.editSwitchCount)
-  fileSwitch.append(fileSwitchLabel, fileSwitchCount)
+  const fileSwitchLabel = el('span', CLASS.editSwitchLabel, t('edit.scope.both'))
+  fileSwitch.append(el('span', CLASS.editTrack), fileSwitchLabel)
   fileSwitch.addEventListener('click', () => {
     withFiles = !withFiles
     fileSwitch.setAttribute('aria-checked', String(withFiles))
@@ -820,8 +844,12 @@ export function openEditPopover(opts: EditPopoverOptions): void {
   files.className = CLASS.editFiles
   const filesSummary = document.createElement('summary')
   filesSummary.innerHTML = FILE_GLYPH
-  const filesSummaryText = el('span', '', t('edit.files.loading'))
-  filesSummary.append(filesSummaryText)
+  const filesSummaryText = el('span', CLASS.editFilesSummaryText, t('edit.files.loading'))
+  const breakdown = el('span', CLASS.editBreakdown)
+  breakdown.hidden = true
+  const chevron = el('span', CLASS.editChevron)
+  chevron.innerHTML = CHEVRON_GLYPH
+  filesSummary.append(filesSummaryText, breakdown, chevron)
   files.append(filesSummary)
   const fileList = document.createElement('ul')
   fileList.className = CLASS.editFileList
@@ -841,7 +869,13 @@ export function openEditPopover(opts: EditPopoverOptions): void {
   submit.setAttribute('aria-label', t('edit.submit'))
   submit.setAttribute('title', t('edit.submit'))
   submit.innerHTML = SEND_GLYPH
-  const chord = el('span', CLASS.editKbd, /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘ ⏎' : 'Ctrl ⏎')
+  // Two capped keys instead of one grey string, the official-shortcut look.
+  const chord = el('span', CLASS.editKbd)
+  for (const key of /Mac|iPhone|iPad/.test(navigator.platform) ? ['⌘', '⏎'] : ['Ctrl', '⏎']) {
+    const cap = document.createElement('kbd')
+    cap.textContent = key
+    chord.append(cap)
+  }
   chord.setAttribute('aria-hidden', 'true')
   bar.append(fileSwitch, el('div', CLASS.editSpacer), chord, cancel, submit)
 
@@ -870,7 +904,7 @@ export function openEditPopover(opts: EditPopoverOptions): void {
     addImages(transfer.files)
   })
 
-  root.append(header, hint, impactLine, field, attach, files, error, bar)
+  root.append(header, hint, impactLine, input, tools, attach, files, error, bar, picker)
 
   /** Lock or unlock the dialog while one submit is in flight. */
   let sending = false
@@ -879,6 +913,7 @@ export function openEditPopover(opts: EditPopoverOptions): void {
     close.disabled = sendingNow
     cancel.disabled = sendingNow
     fileSwitch.disabled = sendingNow
+    addButton.disabled = sendingNow
     submit.disabled = sendingNow
     for (const remove of attach.querySelectorAll<HTMLButtonElement>('.' + CLASS.editChipRemove)) remove.disabled = sendingNow
     submit.setAttribute('aria-busy', String(sendingNow))
@@ -1002,17 +1037,34 @@ export function openEditPopover(opts: EditPopoverOptions): void {
       return
     }
     filesSummaryText.textContent = t('edit.files.count', { count: changes.length })
+    // The breakdown rides next to the count as quiet dotted text; the same
+    // numbers are not repeated on the footer switch.
+    const restoreCount = changes.filter(change => change.action === 'restore').length
+    const deleteCount = changes.length - restoreCount
+    const part = (kind: 'restore' | 'delete', label: string): HTMLElement => {
+      const item = document.createElement('span')
+      item.className = `${CLASS.editBrk} ${kind}`
+      item.append(document.createElement('i'), document.createTextNode(label))
+      return item
+    }
+    const parts: HTMLElement[] = []
+    if (restoreCount > 0) parts.push(part('restore', `${t('edit.tag.restore')} ${restoreCount}`))
+    if (deleteCount > 0) parts.push(part('delete', `${t('edit.tag.delete')} ${deleteCount}`))
+    breakdown.replaceChildren()
+    parts.forEach((item, index) => {
+      if (index > 0) breakdown.append(el('span', CLASS.editBrkSep, '·'))
+      breakdown.append(item)
+    })
+    breakdown.hidden = parts.length === 0
     fileList.replaceChildren(...changes.map((change) => {
       const row = el('li', '')
-      row.append(
-        el('span', CLASS.editFilePath, change.path),
-        el('span', CLASS.editFileTag, change.action === 'restore' ? t('edit.tag.restore') : t('edit.tag.delete')),
-      )
+      const tag = el('span', `${CLASS.editFileTag} ${change.action}`)
+      tag.append(document.createElement('i'), document.createTextNode(change.action === 'restore' ? t('edit.tag.restore') : t('edit.tag.delete')))
+      row.append(el('span', CLASS.editFilePath, change.path), tag)
       return row
     }))
     files.append(fileList)
     fileSwitch.hidden = false
-    fileSwitchCount.textContent = String(changes.length)
   })().catch((cause: unknown) => {
     rewindLog.warn('edit', 'edit preview failed', cause)
     if (root.isConnected) filesSummaryText.textContent = t('edit.files.failed', { message: 'unexpected error' })

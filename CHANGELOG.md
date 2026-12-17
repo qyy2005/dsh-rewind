@@ -6,6 +6,16 @@ and the release steps are documented in
 
 <!-- Release notes for v0.15.0 and earlier live in the GitHub Releases. -->
 
+## [0.29.2] - 2026-12-17
+
+> 适配 DSH >=0.3.0-rc.1 <0.4.0-0
+
+### 其他变更
+
+- **编辑面板界面改版（Nocturne）。** 按用户收藏的 UI 参考（React Bits Prompt Bar / Graphical / Appllama）重做：卡片即输入面（去掉内嵌灰底输入井）、圆形「+」添加图片按钮支持点击选图、粘贴与拖入、文件改动一行显示数量与 还原 a · 删除 b 计数并带旋转箭头，展开为发丝线分隔的路径清单；回滚胶囊改为开关（去掉重复数字）、快捷键改为键帽；强调色统一为紫色。全部颜色使用 --dsw-* 主题 token，自动跟随明暗主题。
+
+**Full Changelog**: https://github.com/qyy2005/dsh-rewind/compare/v0.29.1...v0.29.2
+
 ## [0.29.1] - 2026-12-17
 
 > 适配 DSH >=0.3.0-rc.1 <0.4.0-0
