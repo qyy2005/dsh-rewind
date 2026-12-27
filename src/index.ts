@@ -12,13 +12,14 @@
  * File restore (mode `both`) follows the checkpoint model: one dense
  * `path → FileState` manifest per user message is captured at
  * `agent/pre-step` after the step is admitted, before any model call or tool
- * runs. A file first touched by `write`/`edit` after that point gets a v1 row
- * in the current manifest at the `tools/execute` around-dispatch stage (after
- * approval, before the body), so the row always holds the pre-touch state and
- * a denied call records nothing. Versions live as shared raw byte files; a
+ * runs. A file first touched by `write`/`edit`/`apply_patch` after that point
+ * stages a v1 pre-touch preimage at the `tools/execute` around-dispatch stage
+ * (after approval, before the body). The row is written to the current manifest
+ * only for paths the tracked call reports through `fs/observed`, so a denied
+ * call records nothing. Versions live as shared raw byte files; a
  * rewind reconciles the target manifest against the live disk and applies
  * per-file atomic replaces/deletes. The store keeps the newest 100 manifests
- * per session and survives a host restart. See `src/snapshot.ts`.
+ * per session and survives a host restart. See `src/store/index.ts`.
  *
  * @module dsh-rewind
  */
@@ -31,6 +32,9 @@ import type { ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import type { WorkingDirectoryService } from '@deepseek-ai/dsh-working-directory'
 import type {} from '@deepseek-ai/dsh-settings'
 import z from '@deepseek-ai/schemastery'
+import { join } from 'node:path'
+import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
+import { formatStoreWarning } from './store-warnings.ts'
 import { listRewindCandidates } from './rewind.ts'
 import {
   CONTRACT_VERSION,
@@ -40,7 +44,7 @@ import {
   storeSessionOf,
   type FilesCommit,
 } from './engine.ts'
-import { DEFAULT_MAX_FILE_BYTES, SnapshotStore, type RestoreOutcome } from './snapshot.ts'
+import { DEFAULT_MAX_FILE_BYTES, SnapshotStore, type RestoreOutcome } from './store/index.ts'
 import {
   DEFAULT_CLEANUP_CONFIG,
   runAutoCleanupCheck,
@@ -48,8 +52,8 @@ import {
   type CleanupSettings,
 } from './snapshot-cleanup.ts'
 
-export { SnapshotStore } from './snapshot.ts'
-export type { Checkpoint, FileImpact, FileState, PruneStaleReport, RestoreOutcome, SkippedPath, StoreSession } from './snapshot.ts'
+export { SnapshotStore } from './store/index.ts'
+export type { Checkpoint, FileImpact, FileState, PruneStaleReport, RestoreOutcome, SkippedPath, StoreSession } from './store/index.ts'
 
 export const name = 'dsh-rewind'
 export const inject = ['tools', 'settings']
@@ -77,6 +81,9 @@ export type UiOwner = 'auto' | 'self'
 
 /** The default for {@link UiOwner}: respect a third-party claim. */
 export const DEFAULT_UI_OWNER: UiOwner = 'auto'
+
+/** Sub-directory of the harness home holding this plugin's snapshots. */
+const SNAPSHOT_DIR_NAME = 'rewind-snapshots'
 
 /** The default for {@link FileCheckpointingSettings.fileCheckpointingEnabled}. */
 export const DEFAULT_FILE_CHECKPOINTING_ENABLED = true
@@ -177,26 +184,41 @@ function mutationPathsOf(exec: ToolExecution): readonly string[] {
   return []
 }
 
+/** One first-touch preimage staged for a tool call, awaiting host confirmation. */
+interface StagedEntry {
+  readonly path: string
+  readonly token: string
+}
+
+/** The staged work and observed mutations of one in-flight tool call. */
+interface StagedCall {
+  readonly sessionId: string
+  readonly entries: Map<string, StagedEntry>
+  readonly observed: Set<string>
+}
+
 /** True for the harness fs abort (a normal cancel, never a diagnostic). */
 function isFsAbort(error: unknown): boolean {
   return (error as { readonly code?: unknown } | null)?.code === 'FS_ABORTED'
 }
 
 /**
- * Record the pre-touch state of every path a tracked tool call mutates, during
+ * Stage the pre-touch state of every path a tracked tool call mutates, during
  * `tools/execute` (after approval, before the body). An `apply_patch` add or
- * move destination that does not exist yet is recorded as absent, so a rewind
+ * move destination that does not exist yet is staged as absent, so a rewind
  * deletes it. The store rejects non-regular targets, hard links, over-cap files
  * and a missing current checkpoint; this function only resolves and maps each
- * path.
+ * path. Nothing becomes restorable until the tracked call reports the path
+ * through `fs/observed`.
  */
-async function captureFirstTouch(
+async function stageFirstTouch(
   ctx: Context,
   fs: FileSystem,
   workingDirectory: WorkingDirectoryService,
   store: SnapshotStore,
   exec: ToolExecution,
-): Promise<void> {
+  active: Map<object, StagedCall>,
+): Promise<StagedCall | undefined> {
   if (!TRACKED_TOOLS.has(exec.name)) return
   const agent = exec.agent
   if (agent === undefined) return
@@ -207,6 +229,7 @@ async function captureFirstTouch(
   if (paths.length === 0) return
   const cwd = await workingDirectory.ensure(agent, exec.signal)
   await ensureStoreSession(store, agent.session, message => ctx.logger.warn(message))
+  const call: StagedCall = { sessionId: agent.session.id, entries: new Map(), observed: new Set() }
   for (const path of paths) {
     let target: Awaited<ReturnType<FileSystem['resolve']>>
     try {
@@ -219,10 +242,47 @@ async function captureFirstTouch(
       }
       continue
     }
-    // A non-local backend has no host path a node:fs restore could safely touch.
-    if (fs.processPathFromHostPath(target.displayPath) === undefined) continue
-    const { warnings } = await store.captureFirstTouch(agent.session.id, target.displayPath)
-    for (const warning of warnings) ctx.logger.warn(`[dsh-rewind] ${warning}`)
+    try {
+      // A non-local backend has no host path a node:fs restore could safely touch.
+      if (fs.processPathFromHostPath(target.displayPath) === undefined) continue
+      if (call.entries.has(target.displayPath)) continue
+      const { staged, token, warnings } = await store.stageFirstTouch(agent.session.id, target.displayPath)
+      for (const warning of warnings) ctx.logger.warn(`[dsh-rewind] ${formatStoreWarning(warning)}`)
+      if (staged && token !== null) call.entries.set(target.displayPath, { path: target.displayPath, token })
+    } catch (error) {
+      ctx.logger.warn(`[dsh-rewind] first-touch stage failed for ${path}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  if (call.entries.size === 0) return
+  active.set(exec, call)
+  return call
+}
+
+/**
+ * Commit the staged preimages the tracked call reported through `fs/observed`,
+ * and discard the rest. Runs before the tool result returns so the next
+ * manifest boundary sees the committed rows.
+ */
+async function finishStaged(
+  ctx: Context,
+  store: SnapshotStore,
+  active: Map<object, StagedCall>,
+  exec: ToolExecution,
+  call: StagedCall,
+): Promise<void> {
+  active.delete(exec)
+  for (const entry of call.entries.values()) {
+    try {
+      if (call.observed.has(entry.path)) {
+        const { warnings } = await store.commitFirstTouch(call.sessionId, entry.token)
+        for (const warning of warnings) ctx.logger.warn(`[dsh-rewind] ${formatStoreWarning(warning)}`)
+      } else {
+        await store.discardFirstTouch(call.sessionId, entry.token)
+      }
+    } catch (error) {
+      ctx.logger.warn(`[dsh-rewind] first-touch commit failed for ${entry.path}: ${error instanceof Error ? error.message : String(error)}`)
+      await store.discardFirstTouch(call.sessionId, entry.token).catch(() => undefined)
+    }
   }
 }
 
@@ -252,44 +312,46 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-/** JSON envelope of the candidate read. */
-type CandidatesResult =
-  | { readonly ok: true; readonly value: { readonly candidates: unknown } }
-  | { readonly ok: false; readonly error: { readonly code: string; readonly message: string; readonly details: object } }
+/** Resolve one payload's session to its live agent, or the contract failure. */
+function agentOfPayload(
+  payload: Record<string, unknown>,
+  agentsOf: () => AgentLookup | undefined,
+  logError: (message: string) => void,
+): Agent | Response {
+  const sessionId = payload['sessionId']
+  if (typeof sessionId !== 'string' || sessionId.length === 0) {
+    return contractFailure('bad-request', 'sessionId must be a non-empty string')
+  }
+  const agents = agentsOf()
+  if (agents === undefined) {
+    logError('[dsh-rewind] the agent registry is unavailable')
+    return contractFailure('internal', 'the agent registry is unavailable')
+  }
+  const agent = agents.get(sessionId as SessionId)
+  if (agent === undefined) {
+    return contractFailure('session-not-found', `session ${sessionId} is not attached`)
+  }
+  return agent
+}
 
 /** Build the candidate handler. */
-function createCandidatesHandler(agentsOf: () => AgentLookup | undefined): RewindFetchHandler {
+function createCandidatesHandler(
+  agentsOf: () => AgentLookup | undefined,
+  logError: (message: string) => void,
+): RewindFetchHandler {
   return async (request) => {
-    const failure = (code: string, message: string): Response => Response.json({
-      ok: false,
-      error: { code, message, details: {} },
-    } satisfies CandidatesResult)
     try {
-      if (request.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase() !== 'application/json') {
-        return new Response('content type must be application/json', { status: 415 })
-      }
-      let payload: unknown
-      try {
-        payload = await request.json()
-      } catch {
-        return failure('rewind/bad-request', 'body is not JSON')
-      }
-      if (!isRecord(payload)) return failure('rewind/bad-request', 'invalid payload')
-      const sessionId = payload['sessionId']
-      if (typeof sessionId !== 'string' || sessionId.length === 0) {
-        return failure('rewind/bad-request', 'sessionId must be a non-empty string')
-      }
-      const agents = agentsOf()
-      if (agents === undefined) return failure('rewind/agents-unavailable', 'agent registry is unavailable')
-      const agent = agents.get(sessionId as SessionId)
-      if (agent === undefined) return failure('rewind/session-not-found', `session ${sessionId} is not attached`)
+      const parsed = await readContractPayload(request)
+      if (!parsed.ok) return parsed.response
+      const agent = agentOfPayload(parsed.payload, agentsOf, logError)
+      if (agent instanceof Response) return agent
       // Full surface (the store's 100-candidate window), not the loaded chat window.
-      return Response.json({
-        ok: true,
-        value: { candidates: listRewindCandidates(await agent.session.readEvents(), agent.session.surface.nodes) },
-      } satisfies CandidatesResult)
+      return contractSuccess({
+        candidates: listRewindCandidates(await agent.session.readEvents(), agent.session.surface.nodes),
+      })
     } catch (error) {
-      return failure('rewind/failed', error instanceof Error ? error.message : String(error))
+      logError(`[dsh-rewind] candidates route failed: ${error instanceof Error ? error.message : String(error)}`)
+      return contractFailure('internal', 'internal error')
     }
   }
 }
@@ -360,23 +422,8 @@ function createContractHandlers(deps: ContractRouteDeps): {
   readonly preview: RewindFetchHandler
   readonly commit: RewindFetchHandler
 } {
-  /** Resolve one payload's session to its live agent, or the contract failure. */
-  const agentOf = (payload: Record<string, unknown>): Agent | Response => {
-    const sessionId = payload['sessionId']
-    if (typeof sessionId !== 'string' || sessionId.length === 0) {
-      return contractFailure('bad-request', 'sessionId must be a non-empty string')
-    }
-    const agents = deps.agents()
-    if (agents === undefined) {
-      deps.logError('[dsh-rewind] the agent registry is unavailable')
-      return contractFailure('internal', 'the agent registry is unavailable')
-    }
-    const agent = agents.get(sessionId as SessionId)
-    if (agent === undefined) {
-      return contractFailure('session-not-found', `session ${sessionId} is not attached`)
-    }
-    return agent
-  }
+  const agentOf = (payload: Record<string, unknown>): Agent | Response =>
+    agentOfPayload(payload, deps.agents, deps.logError)
 
   const health: RewindFetchHandler = async () => contractSuccess({ contract: CONTRACT_VERSION })
 
@@ -571,13 +618,10 @@ interface CleanupGate {
 }
 
 /**
- * Lazy auto-cleanup gate. The first session activity of a mount (a user
- * message or a tool call) checks the live policy and, when enabled, runs the
- * sweep. After that the mount does not check again; a restart or remount
- * resets the gate. Runs in the background (voided by callers) and NEVER
- * rejects: an unavailable config fail-closes (deletes nothing) and logs, and a
- * prune failure logs — neither blocks the activity that triggered it. The
- * active `sessionId` is the one directory that must never be pruned.
+ * Lazy auto-cleanup gate: the first session activity of a mount (a user message
+ * or a tool call) runs the sweep at most once. After that the mount does not
+ * check again; a restart or remount resets the gate. Runs in the background
+ * (voided by callers).
  *
  * Each `apply` owns its gate, so a live disable → enable round trip gets a
  * fresh check instead of inheriting another mount's "already checked" latch.
@@ -633,8 +677,7 @@ async function readCleanupPolicy(
 }
 
 /**
- * Mount the checkpoint pipeline and the automatic cleanup trigger: dense
- * manifests at `agent/pre-step` and first-touch rows at `tools/execute`.
+ * Mount the checkpoint pipeline and the automatic cleanup trigger.
  *
  * The checkpoint pipeline mounts through a dynamic
  * `ctx.inject(['fs', 'workingDirectory'])`:
@@ -644,16 +687,15 @@ async function readCleanupPolicy(
  *
  * The pre-step listener is prepended so it observes the final decision after
  * every other listener, then `await next()`; a rejected step creates nothing.
- * Capture runs in `tools/execute` (the around-dispatch stage), NOT in
- * `tools/pre-execute`: a pre-execute `{ kind: 'ask' }` short-circuit from
- * another plugin (e.g. dsh-edit-approval) skips later pre-execute listeners,
- * and a denied call never dispatches — so approved calls are still captured,
- * denied calls record nothing.
+ * First touches are staged in `tools/execute` (the around-dispatch stage), NOT
+ * in `tools/pre-execute`: a pre-execute `{ kind: 'ask' }` short-circuit from
+ * another plugin (e.g. dsh-edit-approval) skips later pre-execute listeners.
  *
  * @param ctx - context carrying `tools` and an optional `fs`.
  * @param config - resolved plugin config: the store options (`snapshotDir`,
- *  `dshHome`, `maxFileBytes`) plus the live policy
- *  (`fileCheckpointingEnabled`, cleanup `enabled`/`maxAgeDays`).
+ *  `maxFileBytes`), the harness-home override that resolves the default store
+ *  root, plus the live policy (`fileCheckpointingEnabled`, cleanup
+ *  `enabled`/`maxAgeDays`).
  */
 export function apply(ctx: Context, config?: Config): void {
   // Fresh per-mount host state: a fired sweep gate would otherwise survive a
@@ -670,11 +712,11 @@ export function apply(ctx: Context, config?: Config): void {
     child.effect(() => child.settings.configure({ auto: false }, ctx.fiber), 'dsh-rewind page policy')
   })
 
-  const dshHome = config?.dshHome
-  const store = new SnapshotStore(config?.snapshotDir, {
-    dshHome,
-    maxFileBytes: config?.maxFileBytes,
-  })
+  const storeRoot = config?.snapshotDir ?? join(resolveDshHome(config?.dshHome), SNAPSHOT_DIR_NAME)
+  const store = new SnapshotStore(storeRoot, { maxFileBytes: config?.maxFileBytes })
+  if (!store.available) {
+    ctx.logger.warn(`[dsh-rewind] native checkpoint store unavailable; file checkpoints and restore are disabled (${store.unavailableReason})`)
+  }
   // Host-internal engine: one commit per session, shared by the public contract.
   const engine = new RewindEngine({
     store,
@@ -697,18 +739,14 @@ export function apply(ctx: Context, config?: Config): void {
     try {
       if (lifecycle.signal.aborted) return
       const { warnings } = await store.loadSession(await storeSessionOf(session), { force: true })
-      for (const warning of warnings) ctx.logger.warn(`[dsh-rewind] ${warning}`)
+      for (const warning of warnings) ctx.logger.warn(`[dsh-rewind] ${formatStoreWarning(warning)}`)
     } catch (error) {
       ctx.logger.warn(`[dsh-rewind] checkpoint store load failed for ${session.id}: ${error instanceof Error ? error.message : String(error)}`)
     }
   }, { global: true })
 
-  // Pre-step is the message boundary: after `next()` so a rejected step or a
-  // later listener's rewrite is honored, before `step()` appends the user
-  // messages and before any model/tool work. `prepend` makes this the
-  // outermost listener, so the decision is final. The boundary only needs the
-  // store, so it is registered globally: a missing or remounted fs service
-  // cannot silently stop checkpoint creation.
+  // Registered globally: the boundary only needs the store, so a missing or
+  // remounted fs service cannot stop checkpoint creation.
   ctx.on('agent/pre-step', async ({ agent }, next) => {
     const decision = await next()
     if (decision.kind !== 'enter' || lifecycle.signal.aborted) return decision
@@ -735,7 +773,7 @@ export function apply(ctx: Context, config?: Config): void {
       }
       if (batch.length === 0) return decision
       const { warnings } = await store.createCheckpoints(session.id, session.header.version, batch)
-      for (const warning of warnings) ctx.logger.warn(`[dsh-rewind] ${warning}`)
+      for (const warning of warnings) ctx.logger.warn(`[dsh-rewind] ${formatStoreWarning(warning)}`)
     } catch (error) {
       // A checkpoint failure must not consume the user's message. Drop the
       // current reference so this turn's later first touches are skipped, and
@@ -747,7 +785,7 @@ export function apply(ctx: Context, config?: Config): void {
   }, { prepend: true, global: true })
 
   // Read-only queries travel over exact `/api` routes; the Fetch registry does
-  // not read `webServer` from Connection's own context. See audit U10.
+  // not read `webServer` from Connection's own context.
   ctx.inject(['connection'], (scope) => {
     const connection = (scope as unknown as { readonly connection?: RewindFetchHost }).connection
     if (connection === undefined) return
@@ -765,18 +803,19 @@ export function apply(ctx: Context, config?: Config): void {
         ctx.logger.error(`[dsh-rewind] route registration failed for ${path}: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
+    const logError = (message: string): void => { ctx.logger.error(message) }
     // The public engine contract.
     const contract = createContractHandlers({
       engine,
       agents: agentsOf,
       syncFiles: (agent, files) => syncCommittedFiles(ctx, fsService, agent, files),
-      logError: message => ctx.logger.error(message),
+      logError,
     })
     registerRoute(CONTRACT_HEALTH_PATH, ['GET'], contract.health)
     registerRoute(CONTRACT_PREVIEW_PATH, ['POST'], contract.preview)
     registerRoute(CONTRACT_COMMIT_PATH, ['POST'], contract.commit)
     // Internal picker read: the full host surface, not the contract.
-    registerRoute(REWIND_CANDIDATES_PATH, ['POST'], createCandidatesHandler(agentsOf))
+    registerRoute(REWIND_CANDIDATES_PATH, ['POST'], createCandidatesHandler(agentsOf, logError))
   })
 
   ctx.inject(['fs', 'workingDirectory'], (scope) => {
@@ -789,24 +828,35 @@ export function apply(ctx: Context, config?: Config): void {
     // route can never hand a released instance to the observation sync.
     scope.effect(() => () => { fsService = undefined }, 'dsh-rewind fs capture')
 
+    const active = new Map<object, StagedCall>()
+    scope.on('fs/observed', (target, _observation, actor) => {
+      if (actor === undefined) return
+      active.get(actor)?.observed.add(target.displayPath)
+    })
+
     scope.on('tools/execute', async (exec: ToolExecution, next): Promise<ToolExecutionResult> => {
       if (lifecycle.signal.aborted) return next()
       const session = exec.agent?.session
       if (session !== undefined && !isSubagentSession(session)) {
         void maybeRunAutoCleanup(ctx, store, session.id, config, lifecycle.signal, cleanupGate)
       }
+      let staged: StagedCall | undefined
       try {
         if (!isFileCheckpointingEnabled(config)) {
           if (session !== undefined && !isSubagentSession(session)) {
             await store.abandonCurrent(session.id).catch(() => undefined)
           }
         } else {
-          await captureFirstTouch(ctx, fs, workingDirectory, store, exec)
+          staged = await stageFirstTouch(ctx, fs, workingDirectory, store, exec, active)
         }
       } catch (error) {
-        ctx.logger.warn(`[dsh-rewind] first-touch capture failed for ${exec.name}: ${error instanceof Error ? error.message : String(error)}`)
+        ctx.logger.warn(`[dsh-rewind] first-touch stage failed for ${exec.name}: ${error instanceof Error ? error.message : String(error)}`)
       }
-      return next()
+      try {
+        return await next()
+      } finally {
+        if (staged !== undefined) await finishStaged(ctx, store, active, exec, staged)
+      }
     })
   })
 }

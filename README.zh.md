@@ -5,7 +5,7 @@ DeepSeek Harness 插件：**就地回退对话到任意更早的用户消息**�
 [English](README.md) | 中文
 
 > [!NOTE]
-> 本仓库是 [SiriLee/dsh-rewind](https://github.com/SiriLee/dsh-rewind) 的 fork（作者 `qyy2005`），基于上游 v0.28.1（适配 DSH `0.3.0-rc.x`），并增加了**编辑并重发**（含原文图片保留、会话变更冲突保护、撤回影响预览、面板贴图）。包名是 `@qyy2005/dsh-rewind`，**尚未发布到 npm**，安装方式见[安装](#安装)。
+> 本仓库是 [SiriLee/dsh-rewind](https://github.com/SiriLee/dsh-rewind) 的 fork（作者 qyy2005），基于上游 v0.30.0（适配 DSH 0.4.0-rc.x），并增加了**编辑并重发**（原文图片保留、会话变更冲突保护、撤回影响预览、面板贴图、Nocturne 界面）。包名 @qyy2005/dsh-rewind，**尚未发布到 npm**，安装方式见[安装](#安装)。
 
 ![回退到更早的消息，可选一并还原文件](docs/preview.zh.svg)
 
@@ -185,16 +185,19 @@ dsh-rewind 提供这份契约。第三方 DSH 插件可将 dsh-rewind 作为回�
 
 ## 开发
 
+构建检查点存储需要 Rust stable、`rustfmt` 和 `clippy`。
+
 ```sh
 npm install            # devDeps 来自 npm registry
-npm run check          # 一键全检：typecheck + build + test + verify:host + pack --dry-run
+npm run build:native   # cargo：当前平台 addon 写入 native/prebuilds/
+npm run build          # esbuild host/client + 声明，并将原生 addon 放入 lib/
+npm run check          # 全检：Rust 格式/lint + typecheck + build + test + verify:host + 打包检查
 npm run typecheck      # tsc 三面编译（host + client + client-test）
-npm test               # vitest：全部单元与兼容性测试套件
-npm run build          # esbuild：lib/index.js（host ESM）+ lib/client.js（loader 闭包）+ .d.ts
+npm test               # vitest：全部单元与兼容性测试套件（需已构建 lib/native）
 node scripts/verify-host.mjs   # 端到端验证构建产物
 ```
 
-`prepack` 在打包前执行完整构建，所以 `npm pack` / `npm publish` 总会产出完整的 `lib/`。请从 npm 或打好的 tarball 安装——git 检出的源码里没有构建好的 `lib/`。
+`prepack` 校验原生目标齐全并执行构建。请从 npm 或打好的 tarball 安装——git 检出的源码里没有构建好的 `lib/`。
 
 维护者：源码布局与架构见 [docs/architecture.md](docs/architecture.md)，harness 接口参考见 [docs/harness-reference.md](docs/harness-reference.md)。
 

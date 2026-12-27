@@ -12,8 +12,7 @@ document describes the guarantees behind that policy.
 ## Trusted boundary
 
 The plugin runs in the DSH host process and therefore holds the host user's
-filesystem authority — it reads and writes files with plain `node:fs`. The
-following are treated as **untrusted inputs**:
+filesystem authority. The following are treated as **untrusted inputs**:
 
 - **Model arguments** — the paths and patch text of file-mutation tool calls
   (they name the paths the checkpoint store records).
@@ -31,6 +30,9 @@ the host's own authority boundaries.
 
 When checkpointing is on, the plugin **automatically captures** checkpoint
 state of tracked mutations, but **never automatically applies** one.
+First-touch preimages are staged at `tools/execute` and committed when the call
+returns only for paths the tracked call reports through `fs/observed`; the rest
+are discarded, so a partially completed patch commits only its completed paths.
 A workspace restore happens only through an explicit user action (the
 per-message ↶ button or `/rewind`), and only when all of the following hold:
 
@@ -77,13 +79,11 @@ check, so a store newer than this build is not discarded by it. See
 ## Conversation integrity
 
 The session log is **append-only** — the plugin never deletes or rewrites
-recorded history. A rewind appends a single marker event whose content is a
-constant placeholder and whose surface operation replaces every surface node
-after the target. The raw log (audit trail, search, `/export`) is untouched;
-only the model-visible surface is cut, so the next request derives its context
-from the target onward. The marker's constant content carries no untrusted text
-into the model context, and the client hides the withdrawn span from the
-rendered transcript. The marker shape is specified in
+recorded history. A rewind appends a single marker event with constant
+placeholder content; the raw log (audit trail, search, `/export`) is untouched,
+only the model-visible surface is cut. The marker's constant content carries no
+untrusted text into the model context, and the client hides the withdrawn span
+from the rendered transcript. The marker shape is specified in
 [architecture](architecture.md).
 
 ## Filesystem containment
@@ -161,6 +161,5 @@ The plugin does not take on these responsibilities. The boundary contract is in
 - It does **not** roll back whole-log state: search, telemetry and `/export`
   still see withdrawn messages (by design; see [boundaries](boundaries.md)).
 - It does **not** restore files that never entered tracking.
-- **Subagent session edits are not tracked**: a subagent runs its own session,
-  so its files cannot be restored by a rewind of the parent, and the plugin
-  offers no rewind inside one. See [boundaries](boundaries.md).
+- **Subagent sessions are out of scope**: their edits are not tracked. See
+  [design boundaries](boundaries.md).

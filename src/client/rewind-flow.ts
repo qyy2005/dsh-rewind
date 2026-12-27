@@ -48,13 +48,13 @@ interface ComposerDraftWriter {
 }
 
 /**
- * Write `text` into the Lexical `contenteditable` composer
- * (`[data-composer-input]`) through the native editing pipeline: set a
- * full-content selection, then `insertText`. That fires `beforeinput`, which
- * the harness's plain-text Lexical editor adopts into its model, exactly like
- * a user typing. Falls back to a direct text-node write when `execCommand` is
- * unavailable (non-Chromium only); best-effort. This is the DOM fallback of
- * the composer write (the primary channel is the `setDraft` facade).
+ * Write `text` into the Lexical `contenteditable` composer through the native
+ * editing pipeline: set a full-content selection, then `insertText`. That fires
+ * `beforeinput`, which the harness's plain-text Lexical editor adopts into its
+ * model, exactly like a user typing. Falls back to a direct text-node write
+ * when `execCommand` is unavailable (non-Chromium only); best-effort. This is
+ * the DOM fallback of the composer write (the primary channel is the `setDraft`
+ * facade).
  */
 function fillComposerEditable(text: string, sessionId: string): boolean {
   const editable = composerSurface(sessionId)
@@ -133,7 +133,6 @@ function imageRefsOfWithdraw(attachments: readonly unknown[]): readonly MessageI
  * @param session - the live session face the rewind targets.
  * @param target - the target user message: its seq, or its durable message id.
  * @param mode - `conversation` (context only) or `both` (context + files).
- * @param isMainViewSession - fill only the session the main view retains.
  * @param setComposerText - writes one session's composer draft.
  * @param restoreImages - restores the target's images into the composer draft.
  * @param failureText - localizes one stable contract failure code.
@@ -171,8 +170,7 @@ export interface EditSendResult {
  * @param fallbackRefs - original refs whose bytes could not be read locally.
  * @param getBaselineHead - the head seq captured when the dialog opened.
  * @param setBaselineHead - updates the accepted baseline.
- * @param isMainViewSession - write the composer only in the main-view session.
- * @param setComposerText - writes one session's composer draft.
+ * @param setComposerText - writes the targeted session's composer draft.
  * @param attachImages - admits files into the composer's own draft.
  * @param restoreImages - host-side restore for unreadable original refs.
  * @param submitComposer - the facade's adjudicated submit.
@@ -187,7 +185,6 @@ export async function runEditAndResend(
   fallbackRefs: readonly MessageImageRef[],
   getBaselineHead: () => number | undefined,
   setBaselineHead: (head: number) => void,
-  isMainViewSession: (sessionId: string) => boolean,
   setComposerText: (sessionId: string, text: string) => boolean,
   attachImages: (sessionId: string, files: readonly File[]) => Promise<boolean>,
   restoreImages: ((sessionId: string, images: readonly MessageImageRef[]) => Promise<void>) | undefined,
@@ -228,7 +225,6 @@ export async function runEditAndResend(
   if (committed.value.files?.applied === false) {
     rewindLog.warn('edit', `file effect unavailable for ${String(target)}: ${committed.value.files.reason}`)
   }
-  if (!isMainViewSession(sessionId)) return { ok: false, code: 'internal' }
   try {
     if (!setComposerText(sessionId, text)) return { ok: false, code: 'composer' }
     if (!await attachImages(sessionId, images)) return { ok: false, code: 'attach' }
@@ -252,7 +248,6 @@ export async function runRewindAndFill(
   session: SessionFace,
   target: RewindTarget,
   mode: 'conversation' | 'both',
-  isMainViewSession: (sessionId: string) => boolean,
   setComposerText: (sessionId: string, text: string) => boolean,
   restoreImages?: (sessionId: string, images: readonly MessageImageRef[]) => Promise<void>,
   failureText?: (code: string) => string,
@@ -284,9 +279,6 @@ export async function runRewindAndFill(
   if (result.value.files?.applied === false) {
     rewindLog.warn('refill', `file effect unavailable for ${target}: ${result.value.files.reason}`)
   }
-  // The user may have switched sessions while the commit ran — fill only the
-  // composer of the session the rewind actually happened in.
-  if (!isMainViewSession(session.sessionId)) return
   // Restore the withdrawn message's images FIRST: adding draft attachments
   // never clobbers an in-progress draft, so this is NOT gated by the
   // empty-composer guard below. Best-effort — a restore failure leaves the text
@@ -311,11 +303,9 @@ export async function runRewindAndFill(
 }
 
 /**
- * The composer's text-holding element: the Lexical `contenteditable`
- * div `[data-composer-input]` (the facade `setDraft` is preferred in
- * `writeComposer`; this DOM path is the fallback). Scoped to the conversation
- * root DSH marks with `data-conversation-session`, so another mounted view's
- * composer can never be read or written.
+ * The composer's text-holding element, scoped to the conversation root DSH
+ * marks with `data-conversation-session`, so another mounted view's composer
+ * can never be read or written.
  * @param sessionId - the session whose composer to find.
  */
 export function composerSurface(sessionId: string): HTMLElement | null {

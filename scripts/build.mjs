@@ -13,7 +13,7 @@
  *                   plus React (the settings card): `react` and
  *                   `react/jsx-runtime` stay external so the injected
  *                   `require` resolves them from the harness web profile's
- *                   module graph (the profile ships React 18).
+ *                   module graph (the profile ships React 19).
  *
  * Type checking is a separate step (`npm run typecheck`, tsc --noEmit); this
  * script only transpiles (esbuild) and runs smoke checks: both outputs must
@@ -22,11 +22,10 @@
 import { build } from 'esbuild'
 import { execSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { copyFile, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { ROOT, currentTarget } from './platforms.mjs'
 
-const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const pkg = JSON.parse(await readFile(join(ROOT, 'package.json'), 'utf8'))
 
 /** Recursively list the client half's source files (the bundle's real inputs). */
@@ -82,7 +81,7 @@ await build({
   bundle: true,
   // React (with react-dom, for the pending layer's portal) and the harness's
   // client UI primitives stay external: the web profile's frozen module table
-  // (PLATFORM_MODULES) resolves these from the harness installation — React 18
+  // (PLATFORM_MODULES) resolves these from the harness installation — React 19
   // plus the shell's own primitives instance, whose styles the shell has already
   // injected. `dsh.client.external` needs no declaration for a baseline module:
   // it only lists requests BEYOND that baseline.
@@ -111,6 +110,32 @@ const bundle = [
   '',
 ].join('\n')
 await writeFile(join(ROOT, 'lib', 'client.js'), bundle)
+
+// ---- native checkpoint store: stage prebuilt addons into lib ----
+const prebuildsDir = join(ROOT, 'native', 'prebuilds')
+const nativeTargets = await readdir(prebuildsDir, { withFileTypes: true }).catch(() => [])
+let nativeCount = 0
+const copiedTargets = new Set()
+for (const entry of nativeTargets) {
+  if (!entry.isDirectory()) continue
+  const source = join(prebuildsDir, entry.name, 'store.node')
+  const destinationDir = join(ROOT, 'lib', 'native', entry.name)
+  try {
+    await mkdir(destinationDir, { recursive: true })
+    await copyFile(source, join(destinationDir, 'store.node'))
+    nativeCount++
+    copiedTargets.add(entry.name)
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error
+  }
+}
+if (nativeCount === 0) {
+  throw new Error('native checkpoint store addon missing: run npm run build:native first')
+}
+const target = currentTarget()
+if (!copiedTargets.has(target)) {
+  throw new Error(`native checkpoint store addon missing for current target ${target}: run npm run build:native first`)
+}
 
 // ---- smoke checks ----
 const host = await readFile(join(ROOT, 'lib', 'index.js'), 'utf8')
@@ -142,4 +167,4 @@ if (!bundle.includes('loaded v') || !bundle.includes('(build ')) {
 for (const dts of ['lib/types/index.d.ts', 'lib/types/client/index.d.ts']) {
   await readFile(join(ROOT, dts), 'utf8')
 }
-console.log('build ok: lib/index.js (host), lib/client.js (client), lib/types/ (declarations)')
+console.log(`build ok: lib/index.js (host), lib/client.js (client), lib/types/ (declarations), lib/native/ (${nativeCount} target(s))`)

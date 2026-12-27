@@ -5,7 +5,7 @@ DeepSeek Harness plugin: **in-window conversation rewind to any earlier user mes
 English | [中文](README.zh.md)
 
 > [!NOTE]
-> This repository is a fork of [SiriLee/dsh-rewind](https://github.com/SiriLee/dsh-rewind) by `qyy2005`, based on upstream v0.28.1 (DSH `0.3.0-rc.x`), adding **edit-and-resend** (with original images kept, a head-change guard, a withdrawal impact preview and pasted/dropped images). The package is named `@qyy2005/dsh-rewind` and is **not published to npm**; see [Install](#install).
+> This repository is a fork of [SiriLee/dsh-rewind](https://github.com/SiriLee/dsh-rewind) by qyy2005, based on upstream v0.30.0 (DSH 0.4.0-rc.x), adding **edit-and-resend** (original images kept, head-change guard, withdrawal impact preview, pasted/dropped images, Nocturne dialog). Package: @qyy2005/dsh-rewind, **not published to npm**; see [Install](#install).
 
 ![Rewind to an earlier message, with optional file restore](docs/preview.svg)
 
@@ -185,16 +185,19 @@ This plugin only appends rewind-marker events to the session log; it never delet
 
 ## Development
 
+Building the checkpoint store requires Rust stable with `rustfmt` and `clippy`.
+
 ```sh
 npm install            # devDeps from the npm registry
-npm run check          # one-shot full gate: typecheck + build + test + verify:host + pack --dry-run
+npm run build:native   # cargo: current platform addon into native/prebuilds/
+npm run build          # esbuild host/client + declarations, stages native addons into lib/
+npm run check          # full gate: Rust format/lint + typecheck + build + test + verify:host + pack check
 npm run typecheck      # tsc on all three surfaces (host + client + client-test)
-npm test               # vitest: all unit and compatibility suites
-npm run build          # esbuild: lib/index.js (host ESM) + lib/client.js (loader closure) + .d.ts
+npm test               # vitest: all unit and compatibility suites (needs built lib/native)
 node scripts/verify-host.mjs   # end-to-end verification of the built artifact
 ```
 
-`prepack` runs the full build, so `npm pack` / `npm publish` always ship a complete `lib/`. Install from npm or a packed tarball — a git checkout has no built `lib/`.
+`prepack` verifies the native target set and runs the build. Install from npm or a packed tarball — a git checkout has no built `lib/`.
 
 Maintainers: the source layout and architecture are in [docs/architecture.md](docs/architecture.md); the harness interface reference is in [docs/harness-reference.md](docs/harness-reference.md).
 

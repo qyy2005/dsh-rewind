@@ -21,11 +21,12 @@ import { REWIND_MARKER_CONTENT, REWIND_MARKER_SOURCE } from './marker.ts'
 import { isHumanUserMessageEvent, planRewind, RewindError, type RewindPlan } from './rewind.ts'
 import {
   SnapshotStore,
-  UnknownStoreVersionError,
+  isUnknownStoreVersionError,
   type RestoreOutcome,
   type SkippedPath,
   type StoreSession,
-} from './snapshot.ts'
+} from './store/index.ts'
+import { formatStoreWarning } from './store-warnings.ts'
 
 /** The contract's major version, reported by `GET /v1/health`. */
 export const CONTRACT_VERSION = 1
@@ -174,7 +175,7 @@ export async function ensureStoreSession(
   // checkpoint write until this load completes (`assertUsable`), so a message
   // appended in the meantime cannot own one. The id prune drops only orphans.
   const { warnings } = await store.loadSession(await storeSessionOf(session))
-  for (const warning of warnings) log(`[dsh-rewind] ${warning}`)
+  for (const warning of warnings) log(`[dsh-rewind] ${formatStoreWarning(warning)}`)
 }
 
 /**
@@ -319,7 +320,6 @@ export class RewindEngine {
     readonly seq: number
     readonly headSeq: number
     readonly mode: RewindMode
-    readonly signal?: AbortSignal
   }): Promise<EngineResult<CommitValue>> {
     const { agent, mode } = input
     const session = agent.session
@@ -354,13 +354,10 @@ export class RewindEngine {
         }
         if (agent.status !== 'idle') {
           agent.cancel({ kind: 'user' }, { keepInbox: true })
-          const stopped = await waitForAgentIdle(agent, input.signal)
+          const stopped = await waitForAgentIdle(agent, undefined)
           if (!stopped) {
             throw new EngineFailureError('turn-running', 'the running turn did not stop in time')
           }
-        }
-        if (input.signal?.aborted === true) {
-          throw new EngineFailureError('turn-running', 'the commit was cancelled')
         }
         // Plan after quiescence: a tool result appended while the turn stopped
         // belongs to the withdrawn surface and must be inside the marker range.
@@ -392,7 +389,11 @@ export class RewindEngine {
   /** Resolve one seq to its human user message, or `target-missing`. */
   private async targetEventOf(session: Session, seq: number): Promise<void> {
     // A one-event window: the pre-reservation check never needs the whole log.
-    const [event] = await session.readEvents(SessionLogOffset(seq), SessionLogOffset(seq + 1))
+    const index = seq === 0 ? 0 : seq
+    if (!Number.isSafeInteger(index) || index < 0 || index >= Number.MAX_SAFE_INTEGER) {
+      throw new EngineFailureError('target-missing', `no human user message at seq ${seq}`)
+    }
+    const [event] = await session.readEvents(SessionLogOffset(index), SessionLogOffset(index + 1))
     if (event === undefined || !isHumanUserMessageEvent(event)) {
       throw new EngineFailureError('target-missing', `no human user message at seq ${seq}`)
     }
@@ -413,7 +414,7 @@ export class RewindEngine {
         skipped: preview.skipped.map(contractSkip),
       }
     } catch (error) {
-      if (error instanceof UnknownStoreVersionError) {
+      if (isUnknownStoreVersionError(error)) {
         this.log(`[dsh-rewind] checkpoint store v${error.version} is newer than this plugin understands; file preview skipped`)
         return { available: false, reason: 'store-unsupported' }
       }
@@ -429,7 +430,7 @@ export class RewindEngine {
     try {
       outcome = await this.deps.store.restoreAfter(session.id, messageId)
     } catch (error) {
-      if (error instanceof UnknownStoreVersionError) {
+      if (isUnknownStoreVersionError(error)) {
         this.log(`[dsh-rewind] checkpoint store v${error.version} is newer than this plugin understands; file restore skipped`)
         return { applied: false, reason: 'store-unsupported' }
       }

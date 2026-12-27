@@ -51,6 +51,43 @@ async function exists(path: string): Promise<void> {
   await access(path)
 }
 
+/** Exact versions the official DSH packages declare for the host-provided vendor libraries. */
+async function officialVendorVersions(): Promise<{ cordis: string; schemastery: string; cosmokit: string }> {
+  const required = new Map<string, Set<string>>()
+  for (const name of Object.keys(pkg.peerDependencies ?? {})) {
+    if (!name.startsWith('@deepseek-ai/dsh-')) continue
+    const manifest = JSON.parse(
+      await readFile(join(root, 'node_modules', name, 'package.json'), 'utf8'),
+    ) as { peerDependencies?: Record<string, string>; dependencies?: Record<string, string> }
+    for (const [vendor, id] of [
+      ['@deepseek-ai/cordis', 'cordis'],
+      ['@deepseek-ai/schemastery', 'schemastery'],
+    ] as const) {
+      const range = manifest.peerDependencies?.[vendor] ?? manifest.dependencies?.[vendor]
+      if (range === undefined) continue
+      const match = /^[~^]?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/u.exec(range.trim())
+      expect(match, `${name} declares an unexpected ${vendor} range: ${range}`).not.toBeNull()
+      const set = required.get(id) ?? new Set<string>()
+      set.add(match![1]!)
+      required.set(id, set)
+    }
+  }
+  const single = (id: string): string => {
+    const set = required.get(id)
+    expect(set?.size, `official DSH packages must agree on one ${id} version`).toBe(1)
+    return [...set!][0]!
+  }
+  const cordis = single('cordis')
+  const schemastery = single('schemastery')
+  const cordisManifest = JSON.parse(
+    await readFile(join(root, 'node_modules', '@deepseek-ai/cordis', 'package.json'), 'utf8'),
+  ) as { dependencies?: Record<string, string> }
+  const cosmokitRange = cordisManifest.dependencies?.['@deepseek-ai/cosmokit']
+  const cosmokitMatch = /^[~^]?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/u.exec((cosmokitRange ?? '').trim())
+  expect(cosmokitMatch, `@deepseek-ai/cordis declares an unexpected cosmokit range: ${String(cosmokitRange)}`).not.toBeNull()
+  return { cordis, schemastery, cosmokit: cosmokitMatch![1]! }
+}
+
 describe('package layout', () => {
   it('ships every artifact the plugin needs at install time', () => {
     expect(pkg.name).toBe('@qyy2005/dsh-rewind')
@@ -60,8 +97,6 @@ describe('package layout', () => {
       'cordis.patch.yml',
       'docs/DETAIL.md',
       'docs/DETAIL.zh.md',
-      'docs/preview.svg',
-      'docs/preview.zh.svg',
       'SECURITY.md',
       // Read by the harness as package resources, not only by the repository.
       'locale/*.json',
@@ -134,6 +169,23 @@ describe('package layout', () => {
     await exists(join(root, pkg.dsh!.bundle!.patch!))
   })
 
+  it.skipIf(!hasPrebuiltLib)('ships the native addon for the current target', async () => {
+    const targets: Record<string, string> = {
+      'linux-x64': 'linux-x64',
+      'linux-arm64': 'linux-arm64',
+      'darwin-arm64': 'macos-arm64',
+      'darwin-x64': 'macos-x64',
+      'win32-x64': 'win-x64',
+    }
+    const target = targets[`${process.platform}-${process.arch}`]
+    expect(target, `unsupported platform target: ${process.platform}-${process.arch}`).toBeDefined()
+    await exists(join(root, 'lib', 'native', target!, 'store.node'))
+    const entries = await readdir(join(root, 'lib', 'native'), { withFileTypes: true })
+    for (const entry of entries) {
+      if (entry.isDirectory()) await exists(join(root, 'lib', 'native', entry.name, 'store.node'))
+    }
+  })
+
   it('never pins machine-local devDependency paths', () => {
     for (const [name, specifier] of Object.entries(pkg.devDependencies ?? {})) {
       const local = isAbsolute(specifier)
@@ -163,24 +215,49 @@ describe('package layout', () => {
     expect(parsed?.[2]).toBe(ceiling)
   })
 
-  it('keeps the verified cordis family on the peer line and above its floor', () => {
-    // A peer names the API floor and its caret line; devDependencies track the
-    // latest verified release. A prerelease vendor version can sit above the
-    // floor without satisfying the caret's prerelease rules, so the suite checks
-    // the line and the floor, not semver inclusion.
-    const numeric = (version: string): number[] =>
-      version.replace(/^\^/u, '').split('-')[0]!.split('.').map(Number)
-    for (const name of ['@deepseek-ai/cordis', '@deepseek-ai/schemastery']) {
-      const peer = pkg.peerDependencies?.[name]
-      const dev = pkg.devDependencies?.[name]
-      expect(peer, `${name} must declare a peer range`).toMatch(/^\^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u)
-      expect(dev, `${name} must pin one version`).toMatch(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u)
-      const [peerMajor, peerMinor, peerPatch] = numeric(peer!) as [number, number, number]
-      const [devMajor, devMinor, devPatch] = numeric(dev!) as [number, number, number]
-      const sameLine = peerMajor === 0 ? devMajor === 0 && devMinor === peerMinor : devMajor === peerMajor
-      expect(sameLine, `${name} dev must stay on the peer's caret line`).toBe(true)
-      const behind = devMajor - peerMajor || devMinor - peerMinor || devPatch - peerPatch
-      expect(behind, `${name} dev must not precede the peer floor`).toBeGreaterThanOrEqual(0)
+  it('keeps vendor peers on the official DSH package versions', async () => {
+    // cordis and schemastery are host-provided vendor libraries: their peer
+    // ranges must name the same exact version the official DSH packages
+    // declare (`~x.y.z`). This is a relation to those packages, not to
+    // devDependency pins.
+    const official = await officialVendorVersions()
+    expect(
+      pkg.peerDependencies?.['@deepseek-ai/cordis'],
+      '@deepseek-ai/cordis peer must match the official DSH declaration',
+    ).toBe(`^${official.cordis}`)
+    expect(
+      pkg.peerDependencies?.['@deepseek-ai/schemastery'],
+      '@deepseek-ai/schemastery peer must match the official DSH declaration',
+    ).toBe(`^${official.schemastery}`)
+  })
+
+  it('pins vendor devDependencies to the official DSH package versions', async () => {
+    // Dev pins follow the verified DSH release like every other @deepseek-ai
+    // dependency; cordis, cosmokit and schemastery are not exempt.
+    const official = await officialVendorVersions()
+    expect(
+      pkg.devDependencies?.['@deepseek-ai/cordis'],
+      '@deepseek-ai/cordis devDependency must match the official DSH version',
+    ).toBe(official.cordis)
+    expect(
+      pkg.devDependencies?.['@deepseek-ai/schemastery'],
+      '@deepseek-ai/schemastery devDependency must match the official DSH version',
+    ).toBe(official.schemastery)
+    expect(
+      pkg.devDependencies?.['@deepseek-ai/cosmokit'],
+      '@deepseek-ai/cosmokit devDependency must match the cordis dependency version',
+    ).toBe(official.cosmokit)
+  })
+
+  it('pins every @deepseek-ai/dsh-* devDependency to one exact version', () => {
+    const versions = Object.entries(pkg.devDependencies ?? {})
+      .filter(([name]) => name.startsWith('@deepseek-ai/dsh-'))
+      .map(([, version]) => version)
+    expect(versions.length, 'the plugin must devDepend on official DSH packages').toBeGreaterThan(0)
+    for (const version of versions) {
+      expect(version, 'a DSH devDependency must pin one exact version')
+        .toMatch(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u)
     }
+    expect(new Set(versions).size, 'every @deepseek-ai/dsh-* devDependency must share one exact version').toBe(1)
   })
 })

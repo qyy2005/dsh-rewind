@@ -1,4 +1,4 @@
-/**
+﻿/**
  * Client plugin styling: one injected `<style>` tag (scoped class names),
  * following the dsh design tokens (`--dsw-*`) so the per-message action, the
  * mode popover, the failure toast and the settings card blend with the

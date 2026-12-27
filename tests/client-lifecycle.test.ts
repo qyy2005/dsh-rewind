@@ -224,7 +224,7 @@ afterEach(() => {
 describe('client plugin lifecycle', () => {
   it('declares the remote namespaces the command gate reads', () => {
     expect(inject).toContain('remote')
-    expect(inject).toContain('remote.commands')
+    expect(inject).toContain('remote:commands')
   })
 
   it('registers the configuration card, the pending bridge and both client commands', () => {
@@ -283,6 +283,24 @@ describe('client plugin lifecycle', () => {
     expect(rewind.available({ sessionId: 'missing' })).toBe(false)
     sessions.binding = () => ({ session: { sessionId: 's1', getSnapshot: () => ({ subagent: { address: { mode: 'continuable' } } }) } })
     expect(rewind.available({ sessionId: 's1' })).toBe(false)
+    mounted.dispose()
+  })
+
+  it('keeps a side conversation eligible for the rewind command', () => {
+    const mounted = mountClient()
+    const sessions = mounted.ctx.sessions as unknown as {
+      binding: (id: string) => unknown
+      list: { getSnapshot: () => unknown }
+    }
+    sessions.binding = id => id === 's1' ? { session: fakeSession() } : undefined
+    sessions.list.getSnapshot = () => ({
+      ids: ['s1'],
+      byId: { s1: { origin: 'side', retainedBy: { mainView: 0 } } },
+      phase: 'ready',
+    })
+    apply(mounted.ctx)
+    const rewind = mounted.contribution(REWIND)!
+    expect(rewind.available({ sessionId: 's1' })).toBe(true)
     mounted.dispose()
   })
 

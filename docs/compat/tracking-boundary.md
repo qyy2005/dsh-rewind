@@ -46,9 +46,9 @@ boundary sees it.
 **At first touch.** When a write-class tool targets a path that is not tracked yet,
 the plugin records its state *before the tool body runs*: `null` for a file that
 does not exist yet, otherwise its current bytes. That row is added to the
-current message's checkpoint as version 1. A call that is denied or cancelled
-before dispatch never reaches this point and records nothing; a tool that fails
-or is cancelled after dispatch leaves the harmless pre-touch row.
+current message's checkpoint as version 1 once the call reports the path through
+`fs/observed`. A call that is denied or cancelled before dispatch never reaches
+this point and records nothing; a failed or cancelled path leaves no row.
 
 **Not on unchanged edits.** Once a path is tracked, an edit does not create a
 new row by itself; the next message boundary records the changed content. An
@@ -179,8 +179,9 @@ when content is restored.
 | Fork / new session id | A new session id gets an empty store and does not inherit file history |
 | Symlinks and hard links | Not captured when first seen; a tracked path that later becomes a symlink, hard link or other non-regular file is skipped and reported on restore |
 | Repointed parent | A parent directory that resolves somewhere other than its captured location is skipped and reported |
-| Crash during restore | Each file is replaced atomically, but the pass is not one cross-file transaction; a crash can leave some files restored and others not. Running the same rewind again converges |
-| Power loss | No fsync; the last checkpoint write can be lost, and the next boundary rebuilds it |
+
+Crash and power-loss durability are covered in [the store format](../format.md)
+and [security model](../security-model.md).
 
 ## 7. Why the boundary sits here
 

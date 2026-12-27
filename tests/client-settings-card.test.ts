@@ -1,4 +1,4 @@
-/**
+﻿/**
  * @vitest-environment jsdom
  *
  * Unit tests for the client configuration card (src/client/settings-card.tsx).

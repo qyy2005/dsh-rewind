@@ -3,12 +3,12 @@
  * retention window, load/orphan cleanup and the fail-closed metadata rules.
  * Everything runs against real files under a temporary directory.
  */
+import { createHash } from 'node:crypto'
 import { link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { checkpointFileName, parseCheckpoint, type Checkpoint } from '../src/snapshot-format.ts'
-import { SnapshotStore, UnknownStoreVersionError, type StoreSession } from '../src/snapshot.ts'
+import { STORE_VERSION_UNSUPPORTED, SnapshotStore, UnknownStoreVersionError, isUnknownStoreVersionError, type Checkpoint, type StoreSession } from '../src/store/index.ts'
 
 let root: string
 let ws: string
@@ -35,11 +35,15 @@ async function checkpoint(messageIds: readonly string[], version = 4): Promise<v
   expect(result.warnings).toEqual([])
 }
 
+/** Spec-derived manifest name (docs/format.md), independent of the implementation. */
+function checkpointFileName(messageId: string): string {
+  const safe = messageId.replace(/[^a-zA-Z0-9._-]/g, '_')
+  return `${safe}-${createHash('sha256').update(messageId).digest('hex').slice(0, 8)}.json`
+}
+
 async function readCheckpoint(messageId: string): Promise<Checkpoint> {
-  const raw = JSON.parse(await readFile(join(storeRoot, sessionId, 'checkpoints', checkpointFileName(messageId)), 'utf8')) as unknown
-  const parsed = parseCheckpoint(raw)
-  if (parsed === undefined) throw new Error(`invalid checkpoint ${messageId}`)
-  return parsed
+  const raw = await readFile(join(storeRoot, sessionId, 'checkpoints', checkpointFileName(messageId)), 'utf8')
+  return JSON.parse(raw) as Checkpoint
 }
 
 async function checkpointFiles(): Promise<string[]> {
@@ -86,6 +90,60 @@ describe('checkpoint creation', () => {
     expect((await store.captureFirstTouch(sessionId, file)).recorded).toBe(false)
     expect(Object.keys((await readCheckpoint('m1')).files)).toEqual([file])
     expect(await versionFiles()).toHaveLength(1)
+  })
+
+  it('stages a first touch without exposing it until commit', async () => {
+    await store.loadSession(view(['m1']))
+    await checkpoint(['m1'])
+    const file = await touch('a.txt', 'one')
+    const staged = await store.stageFirstTouch(sessionId, file)
+    expect(staged).toMatchObject({ staged: true, token: expect.any(String), warnings: [] })
+    expect((await readCheckpoint('m1')).files).toEqual({})
+    expect(await store.preview(sessionId, 'm1')).toMatchObject({ files: [], skipped: [], noCheckpoint: false })
+    expect(await versionFiles()).toHaveLength(1)
+
+    await store.discardFirstTouch(sessionId, staged.token!)
+    expect((await readCheckpoint('m1')).files).toEqual({})
+    expect(await versionFiles()).toEqual([])
+  })
+
+  it('commits a staged first touch exactly once', async () => {
+    await store.loadSession(view(['m1']))
+    await checkpoint(['m1'])
+    const file = await touch('a.txt', 'one')
+    const staged = await store.stageFirstTouch(sessionId, file)
+    expect(await store.commitFirstTouch(sessionId, staged.token!)).toMatchObject({ recorded: true, warnings: [] })
+    expect((await readCheckpoint('m1')).files[file]).toMatchObject({ v: 1, blob: expect.stringMatching(/@v1$/), size: 3 })
+    expect((await store.commitFirstTouch(sessionId, staged.token!)).recorded).toBe(false)
+    expect(await store.discardFirstTouch(sessionId, staged.token!)).toBeUndefined()
+    expect(await versionFiles()).toHaveLength(1)
+  })
+
+  it('reuses the staged preimage when the same path is staged twice', async () => {
+    await store.loadSession(view(['m1']))
+    await checkpoint(['m1'])
+    const file = await touch('a.txt', 'one')
+    const first = await store.stageFirstTouch(sessionId, file)
+    await writeFile(file, 'changed!')
+    const second = await store.stageFirstTouch(sessionId, file)
+    expect(second.staged).toBe(true)
+    expect(second.token).not.toBe(first.token)
+    await store.discardFirstTouch(sessionId, first.token!)
+    expect((await store.commitFirstTouch(sessionId, second.token!)).recorded).toBe(true)
+    expect((await readCheckpoint('m1')).files[file]).toMatchObject({ v: 1, size: 3 })
+    expect(await versionFiles()).toHaveLength(1)
+  })
+
+  it('discards staged preimages and their blobs on abandonCurrent', async () => {
+    await store.loadSession(view(['m1']))
+    await checkpoint(['m1'])
+    const file = await touch('a.txt', 'one')
+    const staged = await store.stageFirstTouch(sessionId, file)
+    expect(await versionFiles()).toHaveLength(1)
+    await store.abandonCurrent(sessionId)
+    expect(await versionFiles()).toEqual([])
+    expect((await store.commitFirstTouch(sessionId, staged.token!)).recorded).toBe(false)
+    expect((await readCheckpoint('m1')).files).toEqual({})
   })
 
   it('records an absent file as a null v1 row', async () => {
@@ -223,7 +281,7 @@ describe('load and retention', () => {
     await writeFile(file, '{', 'utf8')
     const reopened = new SnapshotStore(storeRoot)
     const result = await reopened.loadSession(view(['m1', 'm2']))
-    expect(result.warnings.some(warning => warning.includes('corrupt checkpoint') && warning.includes('discarded'))).toBe(true)
+    expect(result.warnings).toContainEqual({ code: 'checkpoint-corrupt', subject: sessionId, detail: checkpointFileName('m2') })
     await expect(stat(file)).rejects.toThrow()
     expect(await readdir(join(storeRoot, sessionId, 'checkpoints'))).toHaveLength(1)
   })
@@ -260,9 +318,33 @@ describe('load and retention', () => {
     await writeFile(join(storeRoot, sessionId, '5', 'call.json'), '{"callId":"c"}', 'utf8')
     await writeFile(join(storeRoot, sessionId, 'journal-op.json'), '{}', 'utf8')
     const result = await store.loadSession(view(['m1']))
-    expect(result.warnings.some(warning => warning.includes('legacy snapshot data ignored'))).toBe(true)
+    expect(result.warnings).toContainEqual({ code: 'legacy-data-ignored', subject: sessionId })
     await expect(stat(join(storeRoot, sessionId, '5', 'call.json'))).resolves.toBeDefined()
     expect(await store.restoreAfter(sessionId, 'm1')).toMatchObject({ noCheckpoint: true, restored: [], deleted: [] })
+  })
+
+  it('ignores crash leftovers and reclaims orphan versions on load', async () => {
+    await store.loadSession(view(['m1']))
+    await checkpoint(['m1'])
+    const file = await touch('a.txt', 'one')
+    expect((await store.captureFirstTouch(sessionId, file)).recorded).toBe(true)
+    const sessionDir = join(storeRoot, sessionId)
+    const versionsDir = join(sessionDir, 'versions')
+    const orphan = join(versionsDir, `${'0'.repeat(16)}@v99`)
+    const versionTmp = join(versionsDir, 'crashed.tmp')
+    const checkpointTmp = join(sessionDir, 'checkpoints', 'crashed.json.tmp')
+    const metaTmp = join(sessionDir, 'meta.json.tmp')
+    for (const leftover of [orphan, versionTmp, checkpointTmp, metaTmp]) {
+      await writeFile(leftover, 'crashed', 'utf8')
+    }
+
+    const reopened = new SnapshotStore(storeRoot)
+    const result = await reopened.loadSession(view(['m1']))
+    expect(result.warnings).toEqual([])
+    expect(await versionFiles()).toHaveLength(1)
+    for (const leftover of [orphan, versionTmp, checkpointTmp, metaTmp]) {
+      await expect(stat(leftover)).rejects.toThrow()
+    }
   })
 
   it('creates new storage alongside legacy data without touching it', async () => {
@@ -291,7 +373,7 @@ describe('load and retention', () => {
     const meta = join(dir, 'meta.json')
     await writeFile(meta, JSON.stringify({ store: 2, sessionFormat: 4 }), 'utf8')
     const result = await store.loadSession(view(['m1']))
-    expect(result.warnings.some(warning => warning.includes('store format 2 is not supported'))).toBe(true)
+    expect(result.warnings).toContainEqual({ code: 'store-format-unsupported', subject: sessionId, detail: '2' })
     await expect(stat(meta)).rejects.toThrow()
     await checkpoint(['m1'])
     expect(await readCheckpoint('m1')).toBeDefined()
@@ -308,7 +390,7 @@ describe('load and retention', () => {
 
     const reopened = new SnapshotStore(storeRoot)
     const result = await reopened.loadSession(view(['m1'], 4))
-    expect(result.warnings.some(warning => warning.includes('discarded'))).toBe(true)
+    expect(result.warnings).toContainEqual({ code: 'session-format-mismatch', subject: sessionId, detail: '4 vs 3' })
     await expect(stat(join(storeRoot, sessionId, 'checkpoints'))).rejects.toThrow()
     await expect(stat(join(storeRoot, sessionId, 'versions'))).rejects.toThrow()
     await expect(stat(join(legacy, 'old.json'))).resolves.toBeDefined()
@@ -324,9 +406,15 @@ describe('fail-closed metadata', () => {
     const reopened = new SnapshotStore(storeRoot)
     await reopened.loadSession(view(['m1']))
     expect(await reopened.readStoreVersion(sessionId)).toBe(4)
-    await expect(reopened.createCheckpoints(sessionId, 4, ['m2'])).rejects.toBeInstanceOf(UnknownStoreVersionError)
+    await expect(reopened.createCheckpoints(sessionId, 4, ['m2'])).rejects.toMatchObject({ code: STORE_VERSION_UNSUPPORTED })
     await expect(reopened.restoreAfter(sessionId, 'm1')).rejects.toBeInstanceOf(UnknownStoreVersionError)
     await expect(reopened.preview(sessionId, 'm1')).rejects.toBeInstanceOf(UnknownStoreVersionError)
+  })
+
+  it('recognizes the unsupported-version failure by shape, not class identity', () => {
+    expect(isUnknownStoreVersionError({ code: STORE_VERSION_UNSUPPORTED, version: 9, source: '/x/meta.json' })).toBe(true)
+    expect(isUnknownStoreVersionError({ code: STORE_VERSION_UNSUPPORTED, version: 9 })).toBe(false)
+    expect(isUnknownStoreVersionError(new Error('other'))).toBe(false)
   })
 
   it('discards new storage when meta is corrupt but leaves legacy members', async () => {
@@ -337,8 +425,30 @@ describe('fail-closed metadata', () => {
     await writeFile(join(storeRoot, sessionId, 'meta.json'), '{', 'utf8')
     const reopened = new SnapshotStore(storeRoot)
     const result = await reopened.loadSession(view(['m1']))
-    expect(result.warnings.some(warning => warning.includes('corrupt'))).toBe(true)
+    expect(result.warnings).toContainEqual({ code: 'meta-corrupt', subject: sessionId })
     await expect(stat(join(storeRoot, sessionId, 'checkpoints'))).rejects.toThrow()
     await expect(stat(legacy)).resolves.toBeDefined()
+  })
+})
+
+describe('unavailable native platform', () => {
+  it('degrades to an empty store instead of throwing', async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
+    Object.defineProperty(process, 'platform', { ...platform, value: 'aix' })
+    try {
+      const unavailable = new SnapshotStore(storeRoot)
+      expect(unavailable.available).toBe(false)
+      expect(unavailable.unavailableReason).toMatch(/not available/)
+      expect(unavailable.isLoaded(sessionId)).toBe(false)
+      await expect(unavailable.loadSession(view(['m1']))).resolves.toEqual({ warnings: [] })
+      await expect(unavailable.createCheckpoints(sessionId, 4, ['m1'])).resolves.toEqual({ warnings: [] })
+      await expect(unavailable.captureFirstTouch(sessionId, join(ws, 'any.txt'))).resolves.toEqual({ recorded: false, warnings: [] })
+      await expect(unavailable.preview(sessionId, 'm1')).resolves.toEqual({ files: [], skipped: [], noCheckpoint: true })
+      await expect(unavailable.restoreAfter(sessionId, 'm1')).resolves.toMatchObject({ restored: [], deleted: [], skipped: [], failed: [], noCheckpoint: true })
+      await expect(unavailable.exists(join(ws, 'any.txt'))).resolves.toBe(false)
+      await expect(unavailable.readStoreVersion(sessionId)).resolves.toBeNull()
+    } finally {
+      Object.defineProperty(process, 'platform', platform)
+    }
   })
 })

@@ -1,4 +1,4 @@
-/** `dsh-rewind` namespace dictionaries for the client plugin. */
+﻿/** `dsh-rewind` namespace dictionaries for the client plugin. */
 
 /** English dictionary — the canonical key set (the harness fallback language). */
 export const en = {

@@ -17,16 +17,16 @@
   automatic snapshot cleanup.
 - `src/rewind.ts` — pure planning: target resolution, surface range, candidate
   listing.
-- `src/snapshot.ts` — checkpoint store: dense manifests at message boundaries,
-  first-touch capture, per-file restore, retention/GC, stale-session sweep.
-- `src/snapshot-format.ts` — durable format: naming, meta/checkpoint codecs,
-  structural validation.
-- `src/snapshot-fs.ts` — filesystem primitives: atomic JSON, streaming byte
-  compares, location pin, unsafe-target rejection.
+- `src/store/index.ts` — host-facing facade of the checkpoint store; host code
+  imports the store only through this module.
+- `src/store/contract.ts`, `src/store/rust.ts` — public store types/errors and
+  the JS shell that loads the Rust Node-API core.
+- `native/store/` — Rust checkpoint store core: durable format, filesystem
+  primitives, lifecycle/GC/sweep.
 - `src/snapshot-cleanup.ts` — cleanup policy and auto-sweep.
 - `src/client/` — client plugin: `/rewind` and `/undo` commands, ↶ button, mode
   popover, hidden-span computation.
-- `scripts/` — build, badge, host verification, session codec.
+- `scripts/` — build, host verification, session codec.
 - `tests/` — vitest suites (rewind / checkpoint / client / lifecycle).
 - `docs/` — `compat/`, `release/`, plus the design, format and interface docs.
 - Full source layout: `docs/architecture.md`; DSH interfaces:
@@ -44,6 +44,7 @@
 
 ## Further reading
 - Design boundaries: `docs/boundaries.md`
+- Checkpoint store contract: `docs/contracts/store.md`
 - Security model: `docs/security-model.md`
 - Vulnerability reporting policy: `SECURITY.md`
 - Interfaces / compatibility: `docs/harness-reference.md`, `docs/compat/audit.md`

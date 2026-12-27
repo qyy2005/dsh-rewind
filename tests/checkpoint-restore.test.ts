@@ -7,7 +7,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, symlink, truncate, writeFile } from
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { SnapshotStore, UnknownStoreVersionError, type StoreSession } from '../src/snapshot.ts'
+import { SnapshotStore, UnknownStoreVersionError, type StoreSession } from '../src/store/index.ts'
 
 let root: string
 let ws: string
@@ -112,11 +112,13 @@ describe('dense restore semantics', () => {
     await expect(stat(file)).rejects.toThrow()
   })
 
-  it('keeps a first-touch row when the tool later fails', async () => {
+  it('leaves no row when a staged first touch is discarded', async () => {
     await prepare(['m1', 'm2'])
     await checkpoint(['m1'])
     const file = await touch('a.txt', 'one')
-    await capture(file) // the write that would change it never happens
+    const staged = await store.stageFirstTouch(sessionId, file)
+    expect(staged.staged).toBe(true)
+    await store.discardFirstTouch(sessionId, staged.token!)
     await checkpoint(['m2'])
 
     const outcome = await store.restoreAfter(sessionId, 'm1')
@@ -253,18 +255,23 @@ describe('safety rules', () => {
     expect(await readFile(file, 'utf8')).toBe('two')
   })
 
+  it('orders preview paths by UTF-8 bytes, not locale', async () => {
+    await prepare(['m1', 'm2'])
+    await checkpoint(['m1'])
+    const names = ['𝄞.txt', '\uFFFD.txt', '中.txt', 'é.txt', 'z.txt', 'a.txt']
+    const files: string[] = []
+    for (const name of names) files.push(await touch(name, 'v1'))
+    for (const file of files) await capture(file)
+    await checkpoint(['m2'])
+    for (const file of files) await writeFile(file, 'v2')
+
+    const preview = await store.preview(sessionId, 'm1')
+    expect(preview.files.map(file => file.path)).toEqual(
+      ['a.txt', 'z.txt', 'é.txt', '中.txt', '\uFFFD.txt', '𝄞.txt'].map(name => join(ws, name)),
+    )
+  })
+
   it('keeps a single-file atomic replace and converges on rerun', async () => {
-    let fail = true
-    store = new SnapshotStore(storeRoot, {
-      testHooks: {
-        beforeRestoreRename: () => {
-          if (fail) {
-            fail = false
-            throw new Error('injected crash')
-          }
-        },
-      },
-    })
     await prepare(['m1', 'm2'])
     await checkpoint(['m1'])
     const file = await touch('a.txt', 'one')
@@ -272,15 +279,20 @@ describe('safety rules', () => {
     await checkpoint(['m2'])
     await writeFile(file, 'two')
 
-    const first = await store.restoreAfter(sessionId, 'm1')
-    expect(first.failed).toHaveLength(1)
-    // The temp file was cleaned up and the target is still the complete old file.
+    // A leftover restore temp (a crash before the rename) leaves the target at
+    // its old content; the next restore replaces it.
+    const temp = `${file}.rewind-tmp`
+    await writeFile(temp, 'on')
     expect(await readFile(file, 'utf8')).toBe('two')
-    await expect(stat(`${file}.rewind-tmp`)).rejects.toThrow()
+
+    const first = await store.restoreAfter(sessionId, 'm1')
+    expect(first.restored).toEqual([file])
+    expect(await readFile(file, 'utf8')).toBe('one')
+    await expect(stat(temp)).rejects.toThrow()
 
     const second = await store.restoreAfter(sessionId, 'm1')
-    expect(second.restored).toEqual([file])
-    expect(await readFile(file, 'utf8')).toBe('one')
+    expect(second.restored).toEqual([])
+    expect(second.failed).toEqual([])
   })
 })
 
